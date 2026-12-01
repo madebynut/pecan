@@ -20,7 +20,7 @@ resolver = "3"
 [workspace.package]
 version = "1.0.0-rc.1"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "Apache-2.0"
 repository = "https://github.com/madebynut/pecan"
 # The crates build only as parts of the application.
