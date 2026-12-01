@@ -1,6 +1,6 @@
 # 0.7.0 格式化依赖许可证
 
-新增直接后端：dprint-plugin-typescript 0.101.0、malva 0.16.1、markup_fmt 0.28.0、sqlformat 0.5.0。
+新增直接后端：dprint-plugin-typescript 0.101.0、malva 0.16.1、markup_fmt 0.28.0、sqlformat 0.5.1。
 
 以下包含新增的传递依赖；原库文件不修改，缺失文件按实际发布提交从官方仓库获取。
 
@@ -178,13 +178,13 @@
   来源：crates.io release: siphasher 1.0.4/COPYING
   SHA-256：`c962ee4d1d05ddc138b202b2540219ebc57893fcf97b364852094a9a94ce1365`
 
-## sqlformat 0.5.0 · MIT OR Apache-2.0
+## sqlformat 0.5.1 · MIT OR Apache-2.0
 
-- `sqlformat-0.5.0-LICENSE-APACHE.txt`
-  来源：crates.io release: sqlformat 0.5.0/LICENSE-APACHE
+- `sqlformat-0.5.1-LICENSE-APACHE.txt`
+  来源：crates.io release: sqlformat 0.5.1/LICENSE-APACHE
   SHA-256：`62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a`
-- `sqlformat-0.5.0-LICENSE-MIT.txt`
-  来源：crates.io release: sqlformat 0.5.0/LICENSE-MIT
+- `sqlformat-0.5.1-LICENSE-MIT.txt`
+  来源：crates.io release: sqlformat 0.5.1/LICENSE-MIT
   SHA-256：`23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3`
 
 ## stacker 0.1.25 · MIT OR Apache-2.0

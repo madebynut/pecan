@@ -1,0 +1,3 @@
+# Keeps `cargo fmt --all` from reformatting the published sources, which an older
+# rustfmt laid out differently.
+disable_all_formatting = true

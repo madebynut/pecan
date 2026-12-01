@@ -1,5 +1,9 @@
 //! Language detection and dispatch for bounded local formatting.
 use crate::{FormatError, FormattedCode, config, json, web};
+use anyhow::Context as _;
+
+/// Stack for one formatting call; matches the document converters in `pecan-import`.
+const STACK_SIZE: usize = 16 * 1024 * 1024;
 /// A supported grammar and its local formatting backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -79,14 +83,38 @@ impl Format {
     ///
     /// # Errors
     /// Rejects invalid syntax, unsafe source mappings and input exceeding bounded resources.
+    ///
+    /// The parsers recurse once per nesting level or chained operator, so the work runs on
+    /// a dedicated thread with a 16 MiB stack. Callers are typically executor
+    /// threads whose 512 KiB stacks an ordinary 4 KiB code block can exhaust, and a stack
+    /// overflow aborts the whole process rather than failing this call.
     pub fn format(self, source: &str, indent: usize) -> Result<FormattedCode, FormatError> {
-        let result = match self {
+        thread_local! {
+            // Markup formats its embedded scripts and styles re-entrantly on the same thread.
+            static DEDICATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let run = || match self {
             Self::Json => json::json(source, indent),
             Self::Yaml => config::yaml(source, indent),
             Self::Toml => config::toml(source, indent),
             _ => web::format(self, source, indent),
         };
-        result.map_err(FormatError::new)
+        if DEDICATED.get() {
+            return run().map_err(FormatError::new);
+        }
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("pecan-format".into())
+                .stack_size(STACK_SIZE)
+                .spawn_scoped(scope, || {
+                    DEDICATED.set(true);
+                    run()
+                })
+                .context("could not start the formatting thread")?
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the formatter panicked")))
+        })
+        .map_err(FormatError::new)
     }
     /// Maximum accepted input bytes for this backend.
     pub fn input_limit(self) -> usize {

@@ -355,7 +355,12 @@ fn sequence_numbers_keep_equal_circles_and_fit_their_glyphs() {
                         usvg::Node::Text(text)
                             if text.chunks().iter().any(|chunk| chunk.text() == label) =>
                         {
-                            return Some(text.flattened().abs_bounding_box());
+                            // Absolute bounds include the root viewBox mapping; the
+                            // circle center is in SVG user space, so map them back.
+                            return text
+                                .flattened()
+                                .abs_bounding_box()
+                                .transform(text.abs_transform().invert()?);
                         }
                         _ => {}
                     }

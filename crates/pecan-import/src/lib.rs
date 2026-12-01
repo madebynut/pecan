@@ -341,6 +341,10 @@ fn file_url(path: &Path) -> String {
     url::Url::from_file_path(path)
         .map_or_else(|()| path.to_string_lossy().into_owned(), String::from)
 }
+/// Images an imported package may load from outside itself: web and inline data.
+fn remote_image(target: &str) -> bool {
+    url::Url::parse(target).is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "data"))
+}
 fn adapt_inlines(inlines: &mut [Inline], targets: &[Option<String>], original: &Path) {
     for inline in inlines {
         match inline {
@@ -361,6 +365,12 @@ fn adapt_inlines(inlines: &mut [Inline], targets: &[Option<String>], original: &
                         .filter(|url| url.scheme() == "file")
                         .map_or_else(|| file_url(&original.join(&*target)), String::from);
                 }
+                ImageSource::External(target) if !remote_image(target) => {
+                    // A package must not point the reader, and later an export, at an
+                    // arbitrary file elsewhere on this computer (`file:`, absolute paths,
+                    // drive letters) or hand an unknown scheme to a loader.
+                    *source = ImageSource::Unavailable;
+                }
                 _ => {}
             },
             Inline::Link { content, .. } => adapt_inlines(content, targets, original),
@@ -372,6 +382,42 @@ fn adapt_inlines(inlines: &mut [Inline], targets: &[Option<String>], original: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_images_cannot_point_at_other_local_files() {
+        let original = std::env::temp_dir();
+        let image = |target: &str| Inline::Image {
+            alt: "v".into(),
+            source: ImageSource::External(target.into()),
+        };
+        let mut inlines = vec![
+            image("file:///etc/x.png"),
+            image("/etc/x.png"),
+            image("C:/Windows/x.png"),
+            image("smb://host/share/x.png"),
+            image("https://example.com/x.png"),
+            image("data:image/png;base64,AA=="),
+            image("media/x.png"),
+        ];
+        adapt_inlines(&mut inlines, &[], &original);
+        let sources: Vec<_> = inlines
+            .iter()
+            .map(|inline| match inline {
+                Inline::Image { source, .. } => source,
+                _ => unreachable!(),
+            })
+            .collect();
+        for source in &sources[..4] {
+            assert!(matches!(source, ImageSource::Unavailable), "{source:?}");
+        }
+        assert!(
+            matches!(sources[4], ImageSource::External(url) if url == "https://example.com/x.png")
+        );
+        assert!(matches!(sources[5], ImageSource::External(url) if url.starts_with("data:")));
+        assert!(
+            matches!(sources[6], ImageSource::External(url) if url.starts_with("file://") && url.ends_with("/media/x.png"))
+        );
+    }
 
     #[test]
     fn slow_conversions_time_out_and_release_their_overdue_slot() {

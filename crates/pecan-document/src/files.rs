@@ -93,13 +93,16 @@ fn share(_: &Path) -> Option<(&std::ffi::OsStr, &std::ffi::OsStr)> {
 /// client briefly holds the destination open, so those transient failures are retried
 /// for about two seconds before the error is returned.
 ///
+/// On Unix the parent directory is synced after the rename, so a crash cannot lose
+/// the rename itself on filesystems that journal directory entries lazily.
+///
 /// # Errors
 /// Returns the final I/O error; the temporary file is removed.
 pub fn persist(mut temporary: tempfile::NamedTempFile, target: &Path) -> std::io::Result<()> {
     let mut delay = std::time::Duration::from_millis(25);
     for _ in 0..7 {
         match temporary.persist(target) {
-            Ok(_) => return Ok(()),
+            Ok(_) => return sync_parent(target),
             Err(error) if transient(&error.error) => {
                 temporary = error.file;
                 std::thread::sleep(delay);
@@ -108,10 +111,39 @@ pub fn persist(mut temporary: tempfile::NamedTempFile, target: &Path) -> std::io
             Err(error) => return Err(error.error),
         }
     }
-    temporary
-        .persist(target)
-        .map(drop)
-        .map_err(|error| error.error)
+    temporary.persist(target).map_err(|error| error.error)?;
+    sync_parent(target)
+}
+
+/// Flush the directory entry written by a rename onto `target`.
+#[cfg(unix)]
+fn sync_parent(target: &Path) -> std::io::Result<()> {
+    let parent = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    // A directory that cannot be opened for reading (or a filesystem that cannot sync
+    // one) cannot be flushed this way; the rename has already succeeded.
+    let Ok(directory) = std::fs::File::open(parent) else {
+        return Ok(());
+    };
+    match directory.sync_all() {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Windows has no directory handle to flush; `MoveFileEx` replaces the entry itself.
+#[cfg(not(unix))]
+fn sync_parent(_: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn transient(error: &std::io::Error) -> bool {
@@ -134,6 +166,24 @@ mod tests {
         persist(temporary, &target).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "after");
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_succeeds_when_the_directory_cannot_be_opened_for_syncing() {
+        use std::{io::Write as _, os::unix::fs::PermissionsExt as _};
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("write-only");
+        std::fs::create_dir(&folder).unwrap();
+        let target = folder.join("note.md");
+        std::fs::write(&target, "before").unwrap();
+        let mut temporary = tempfile::NamedTempFile::new_in(&folder).unwrap();
+        temporary.write_all(b"after").unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let result = persist(temporary, &target);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after");
     }
 
     #[test]

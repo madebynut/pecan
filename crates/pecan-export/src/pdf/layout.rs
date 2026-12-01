@@ -131,6 +131,14 @@ pub(super) fn render(
         reserved: 0.,
         suppress_space: false,
     };
+    // A document that cannot fit fails before thousands of pages are shaped. The
+    // estimate is a lower bound, so a document that fits is never rejected here;
+    // the per-page check in `new_page` still catches everything else. One point of
+    // slack per page covers the `fits` tolerance.
+    ensure!(
+        minimum_height(blocks, line_height) <= MAX_PAGES as f64 * f64::from(BOTTOM - TOP + 1.),
+        "PDF 超过 {MAX_PAGES} 页导出预算"
+    );
     for (index, block) in blocks.iter().enumerate() {
         pager.block(block, blocks.get(index + 1))?;
     }
@@ -295,18 +303,15 @@ impl Pager<'_> {
     }
 
     fn paragraph(&mut self, para: &Para, next: Option<&Block>) -> Result<()> {
-        let (size, before, after) = match para.kind {
-            ParaKind::Heading(level) => {
-                let size = BODY_SIZE * heading_scale(level);
-                (
-                    size,
-                    if level == 1 { size * 0.9 } else { size * 1.6 },
-                    size * 0.65,
-                )
-            }
-            ParaKind::Body => (BODY_SIZE, BODY_SIZE * 0.75, BODY_SIZE * 0.75),
-            ParaKind::Item => (BODY_SIZE, BODY_SIZE * 0.25, BODY_SIZE * 0.25),
-            ParaKind::Footnote => (BODY_SIZE * 0.88, BODY_SIZE * 0.4, BODY_SIZE * 0.4),
+        let size = paragraph_size(para.kind);
+        let (before, after) = match para.kind {
+            ParaKind::Heading(level) => (
+                if level == 1 { size * 0.9 } else { size * 1.6 },
+                size * 0.65,
+            ),
+            ParaKind::Body => (BODY_SIZE * 0.75, BODY_SIZE * 0.75),
+            ParaKind::Item => (BODY_SIZE * 0.25, BODY_SIZE * 0.25),
+            ParaKind::Footnote => (BODY_SIZE * 0.4, BODY_SIZE * 0.4),
         };
         let (before, after) = if self.inset > 0. {
             (before.min(BODY_SIZE * 0.5), after.min(BODY_SIZE * 0.5))
@@ -316,11 +321,7 @@ impl Pager<'_> {
         let left = self.left() + para.indent;
         let width = self.width() - para.indent;
         let padding = if para.quote > 0 { QUOTE_PAD_Y } else { 0. };
-        let line_height = if matches!(para.kind, ParaKind::Heading(_)) || para.keep_next {
-            1.35
-        } else {
-            self.line_height
-        };
+        let line_height = paragraph_line_height(para, self.line_height);
         let paragraph = Paragraph {
             inlines: &para.inlines,
             role: Role::Body,
@@ -1154,6 +1155,42 @@ pub(super) fn heading_scale(level: u8) -> f32 {
     [2., 1.6, 1.3, 1.15, 1.05, 1.][usize::from(level.clamp(1, 6) - 1)]
 }
 
+fn paragraph_size(kind: ParaKind) -> f32 {
+    match kind {
+        ParaKind::Heading(level) => BODY_SIZE * heading_scale(level),
+        ParaKind::Body | ParaKind::Item => BODY_SIZE,
+        ParaKind::Footnote => BODY_SIZE * 0.88,
+    }
+}
+
+fn paragraph_line_height(para: &Para, line_height: f32) -> f32 {
+    if matches!(para.kind, ParaKind::Heading(_)) || para.keep_next {
+        1.35
+    } else {
+        line_height
+    }
+}
+
+/// Vertical space the blocks need at least, in points: every paragraph with visible
+/// text has a first line of at least `size × line height` (its line box), and
+/// lines never overlap or share a page boundary. Other blocks count as zero.
+fn minimum_height(blocks: &[Block], line_height: f32) -> f64 {
+    blocks
+        .iter()
+        .map(|block| match block {
+            Block::Paragraph(para)
+                if para.inlines.iter().any(
+                    |inline| matches!(inline, Inline::Text(text, _) if !text.trim().is_empty()),
+                ) =>
+            {
+                f64::from(paragraph_size(para.kind) * paragraph_line_height(para, line_height))
+            }
+            Block::Note { blocks, .. } => minimum_height(blocks, line_height),
+            _ => 0.,
+        })
+        .sum()
+}
+
 /// A paragraph of a table cell. `width` is the cell's inner width; a list
 /// item starts further in. Objects taller than `max_height` are scaled down.
 fn cell_paragraph(para: &Para, width: f32, max_height: f32) -> Paragraph<'_> {
@@ -1742,6 +1779,50 @@ mod tests {
             pager.y, BOTTOM,
             "failed allocation does not alter pagination"
         );
+    }
+
+    #[test]
+    fn an_over_budget_document_fails_before_layout() {
+        let lines_per_page = ((BOTTOM - TOP) / (BODY_SIZE * 1.6)) as usize + 1;
+        let blocks: Vec<Block> = (0..MAX_PAGES * lines_per_page + 1)
+            .map(|_| {
+                Block::Paragraph(cell_para(
+                    vec![Inline::Text(
+                        "正文".into(),
+                        Style::new(Role::Body, BODY_SIZE, INK),
+                    )],
+                    ParaKind::Body,
+                    0.,
+                    None,
+                ))
+            })
+            .collect();
+        let mut fonts = fonts();
+        let started = std::time::Instant::now();
+        let error = render(&blocks, &mut fonts, 1.6, "budget").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("PDF 超过 {MAX_PAGES} 页导出预算")
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "fails without shaping pages: {:?}",
+            started.elapsed()
+        );
+        // Blank paragraphs take no space, so the estimate never counts them.
+        let blank = |text: &str| {
+            Block::Paragraph(cell_para(
+                vec![Inline::Text(
+                    text.into(),
+                    Style::new(Role::Body, BODY_SIZE, INK),
+                )],
+                ParaKind::Body,
+                0.,
+                None,
+            ))
+        };
+        assert_eq!(minimum_height(&[blank(" "), blank("")], 1.6), 0.);
+        assert!(minimum_height(&blocks[..1], 1.6) > 0.);
     }
 
     /// A table cell with one plain paragraph.

@@ -170,7 +170,12 @@ impl Document {
         } else {
             0
         };
-        let source: &str = &full[bom..];
+        // Front matter is YAML, not Markdown: CommonMark would read its closing `---`
+        // as a setext heading underline. Show it as a YAML code card and index the
+        // Markdown after it, shifted back like the byte order mark.
+        let matter = front_matter(&full);
+        let skip = bom + matter.as_ref().map_or(0, |(full, _)| full.end);
+        let source: &str = &full[skip..];
         check_structure(source)?;
         let options = Options::ENABLE_TABLES
             | Options::ENABLE_STRIKETHROUGH
@@ -416,12 +421,43 @@ impl Document {
                 .partition_point(|block| block.source_range().end <= heading.source.start)
                 .min(blocks.len().saturating_sub(1));
         }
-        if bom > 0 {
+        if skip > 0 {
             for block in &mut blocks {
-                block.shift(bom);
+                block.shift(skip);
             }
             for heading in &mut headings {
-                heading.source = heading.source.start + bom..heading.source.end + bom;
+                heading.source = heading.source.start + skip..heading.source.end + skip;
+            }
+        }
+        // Empty front matter is skipped like the byte order mark and shows nothing.
+        if let Some((matter, body)) = matter
+            && !body.is_empty()
+        {
+            let matter = matter.start + bom..matter.end + bom;
+            let code = body.start + bom..body.end + bom;
+            let pages = code_pages(&full, code.clone());
+            let count = pages.len();
+            let rows = pages.into_iter().enumerate().map(|(index, content)| {
+                let start = if index == 0 {
+                    matter.start
+                } else {
+                    content.start
+                };
+                let end = if index + 1 == count {
+                    matter.end
+                } else {
+                    content.end
+                };
+                Block::CodePage {
+                    source: start..end,
+                    content,
+                    code: code.clone(),
+                    language: "yaml".to_owned(),
+                }
+            });
+            blocks.splice(0..0, rows);
+            for heading in &mut headings {
+                heading.block += count;
             }
         }
         Ok(Self {
@@ -455,6 +491,109 @@ impl Document {
             .partition_point(|block| block.source_range().end <= offset);
         (index < self.blocks.len()).then_some(index)
     }
+}
+
+/// YAML front matter at the very start of a file (`SKILL.md`, Jekyll, Hugo).
+///
+/// The first line (after a byte order mark) is `---`, and a later `---` or `...` line
+/// closes the block. A closing line right after the opening one is empty front matter,
+/// as in Jekyll and GitHub, with an empty body. A leading `---` is also a Markdown
+/// thematic break, so any other block must read as a YAML mapping as well: its first
+/// line that is not blank or a `#` comment is a `key:` (plain or quoted, then a space or
+/// the line end), and every other line starting in the first column is a key, a `#`
+/// comment or a `- ` sequence item. Anything else, such as a paragraph, a setext heading
+/// (`---`, `Title`, `---`) or only blank lines between two rules, stays Markdown. Without
+/// a closing line there is no front matter.
+/// Returns the full range (through the closing line's newline) and the body.
+pub fn front_matter(source: &str) -> Option<(Range<usize>, Range<usize>)> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let offset = |line: &str| line.as_ptr() as usize - source.as_ptr() as usize;
+    let mut lines = source.split_inclusive('\n');
+    let opening = lines.next()?;
+    if opening.trim_end() != "---" {
+        return None;
+    }
+    let body_start = opening.len();
+    let first = lines.next()?;
+    if matches!(first.trim_end(), "---" | "...") {
+        return Some((0..body_start + first.len(), body_start..body_start));
+    }
+    let mut keyed = false;
+    for line in std::iter::once(first).chain(lines) {
+        let text = line.trim_end();
+        if matches!(text, "---" | "...") {
+            let start = offset(line);
+            return keyed.then_some((0..start + line.len(), body_start..start));
+        }
+        if text.is_empty() || text.starts_with('#') || text.starts_with([' ', '\t']) {
+            continue;
+        }
+        if !(yaml_key(text) || (keyed && (text == "-" || text.starts_with("- ")))) {
+            return None;
+        }
+        keyed = true;
+    }
+    None
+}
+
+/// A YAML block mapping key at the start of `line`: `key:`, `"key":` or `'key':`, followed
+/// by a space, a tab or the end of the line.
+fn yaml_key(line: &str) -> bool {
+    let after_colon = |rest: &str| {
+        rest.strip_prefix(':')
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+    };
+    if let Some(quote @ ('"' | '\'')) = line.chars().next() {
+        let mut escaped = false;
+        for (index, c) in line.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' && quote == '"' {
+                escaped = true;
+            } else if c == quote {
+                return after_colon(&line[index + 1..]);
+            }
+        }
+        return false;
+    }
+    // A plain key cannot start with a YAML indicator.
+    if line.starts_with([
+        '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '%', '@', '`',
+    ]) {
+        return false;
+    }
+    line.match_indices(':')
+        .any(|(index, _)| index > 0 && after_colon(&line[index..]))
+}
+
+/// Show front matter as a fenced YAML block, which every exporter already styles.
+/// Empty front matter is removed, as the reader shows nothing for it.
+pub fn expand_front_matter(source: &str) -> Cow<'_, str> {
+    let Some((full, body)) = front_matter(source) else {
+        return Cow::Borrowed(source);
+    };
+    let bom = source.len() - source.strip_prefix('\u{feff}').unwrap_or(source).len();
+    let rest = &source[bom..];
+    if body.is_empty() {
+        return Cow::Owned(format!("{}{}", &source[..bom], &rest[full.end..]));
+    }
+    let yaml = &rest[body];
+    let mut fence = "```".to_owned();
+    while yaml.contains(fence.as_str()) {
+        fence.push('`');
+    }
+    let mut out = String::with_capacity(source.len() + 16);
+    out.push_str(&source[..bom]);
+    out.push_str(&fence);
+    out.push_str("yaml\n");
+    out.push_str(yaml);
+    if !yaml.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&fence);
+    out.push('\n');
+    out.push_str(&rest[full.end..]);
+    Cow::Owned(out)
 }
 
 fn check_structure(source: &str) -> Result<(), ParseDocumentError> {

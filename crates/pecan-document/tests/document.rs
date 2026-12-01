@@ -86,6 +86,13 @@ fn unicode_literal_search_is_case_insensitive_and_bounded() {
             .unwrap();
     let results = SearchQuery::new("rUsT").unwrap().find(&document);
     assert_eq!(results.len(), 4096, "search allocations are bounded");
+    let (capped, truncated) = SearchQuery::new("rUsT").unwrap().find_capped(&document);
+    assert_eq!(capped, results);
+    assert!(truncated, "8000 occurrences exceed the cap");
+    let exact = Document::parse("rust ".repeat(4096)).unwrap();
+    let (all, truncated) = SearchQuery::new("rust").unwrap().find_capped(&exact);
+    assert_eq!(all.len(), 4096);
+    assert!(!truncated, "exactly the cap is not truncated");
     let chinese = SearchQuery::new("中文").unwrap().find(&document);
     assert_eq!(&document.source()[chinese[0].source_range()], "中文");
     assert!(SearchQuery::new("  ").is_none());
@@ -481,4 +488,163 @@ fn a_fence_indented_four_spaces_is_code_not_the_closing_fence() {
             .unwrap();
         assert_eq!(&source[code], body, "{source:?}");
     }
+}
+
+#[test]
+fn skill_front_matter_is_a_yaml_card_not_a_heading() {
+    let source = "\u{feff}---\nname: pecan\ndescription: Read docs.\n---\n\n# Title\n\nBody\n";
+    let document = Document::parse(source.to_owned()).unwrap();
+    let Block::CodePage {
+        source: range,
+        code,
+        language,
+        ..
+    } = &document.blocks()[0]
+    else {
+        panic!(
+            "front matter must be the first card: {:?}",
+            document.blocks()
+        );
+    };
+    assert_eq!(language, "yaml");
+    assert_eq!(
+        &source[code.clone()],
+        "name: pecan\ndescription: Read docs.\n"
+    );
+    assert_eq!(
+        &source[range.clone()],
+        "---\nname: pecan\ndescription: Read docs.\n---\n"
+    );
+    let titles: Vec<_> = document.headings().iter().map(|h| h.title()).collect();
+    assert_eq!(titles, ["Title"]);
+    let heading = &document.headings()[0];
+    assert!(
+        document.blocks()[heading.block_index()]
+            .source_range()
+            .contains(&heading.source_range().start)
+    );
+    assert_eq!(source[heading.source_range()].trim_end(), "# Title");
+}
+
+#[test]
+fn leading_rule_without_closing_line_stays_markdown() {
+    for source in ["---\nonly text\n", "---\n\n---\n", "---\n"] {
+        assert!(pecan_document::front_matter(source).is_none(), "{source:?}");
+    }
+    let expanded = pecan_document::expand_front_matter("---\na: 1\n...\nText\n");
+    assert_eq!(expanded, "```yaml\na: 1\n```\nText\n");
+}
+
+#[test]
+fn empty_front_matter_shows_nothing_and_a_blank_first_line_is_allowed() {
+    for (source, full) in [
+        ("---\n---\n# Title\n", "---\n---\n"),
+        ("---\n...\n# Title\n", "---\n...\n"),
+        ("\u{feff}---\r\n---\r\n# Title\r\n", "---\r\n---\r\n"),
+    ] {
+        let rest = source.strip_prefix('\u{feff}').unwrap_or(source);
+        let (range, body) = pecan_document::front_matter(source).unwrap();
+        assert_eq!(&rest[range], full, "{source:?}");
+        assert!(body.is_empty(), "{source:?}");
+        let document = Document::parse(source.to_owned()).unwrap();
+        // No card and no thematic break: every block starts after the front matter.
+        let after = source.len() - rest.len() + full.len();
+        assert!(
+            document
+                .blocks()
+                .iter()
+                .all(|block| !matches!(block, Block::CodePage { .. })
+                    && block.source_range().start >= after),
+            "{source:?}: {:?}",
+            document.blocks()
+        );
+        let titles: Vec<_> = document.headings().iter().map(|h| h.title()).collect();
+        assert_eq!(titles, ["Title"], "{source:?}");
+        let heading = &document.headings()[0];
+        assert_eq!(source[heading.source_range()].trim_end(), "# Title");
+        let expanded = pecan_document::expand_front_matter(source);
+        assert_eq!(
+            expanded.trim_start_matches('\u{feff}').trim_end(),
+            "# Title"
+        );
+    }
+    assert!(
+        Document::parse("---\n---\n".into())
+            .unwrap()
+            .blocks()
+            .is_empty()
+    );
+
+    let source = "---\n\nname: x\n---\nBody\n";
+    let (range, body) = pecan_document::front_matter(source).unwrap();
+    assert_eq!(&source[range], "---\n\nname: x\n---\n");
+    assert_eq!(&source[body], "\nname: x\n");
+    let document = Document::parse(source.to_owned()).unwrap();
+    assert!(matches!(
+        &document.blocks()[0],
+        Block::CodePage { language, .. } if language == "yaml"
+    ));
+}
+
+#[test]
+fn front_matter_must_read_as_a_yaml_mapping() {
+    fn body(source: &str) -> Option<(&str, &str)> {
+        pecan_document::front_matter(source).map(|(full, body)| {
+            let rest = source.strip_prefix('\u{feff}').unwrap_or(source);
+            (&rest[full], &rest[body])
+        })
+    }
+    // A thematic break followed by Markdown is not front matter, however far the next rule is.
+    for source in [
+        "---\nIntro para\n\n# Heading\n\nMore\n\n---\n\nEnd\n",
+        "---\nTitle\n---\n",
+        "---\n# comment\nTitle\n---\n",
+        "---\n- item\n---\n",
+        "---\nname: x\nplain text\n---\n",
+        "---\nurl://x\n---\n",
+        "---\n\"unterminated: x\n---\n",
+        "---\nname: x\n",
+        "\n---\nname: x\n---\n",
+        "Text\n---\nname: x\n---\n",
+    ] {
+        assert_eq!(body(source), None, "{source:?}");
+    }
+    for (source, full, yaml) in [
+        (
+            "---\nname: pecan\n---\n# Title\n",
+            "---\nname: pecan\n---\n",
+            "name: pecan\n",
+        ),
+        (
+            "\u{feff}---\nname: x\n---\n",
+            "---\nname: x\n---\n",
+            "name: x\n",
+        ),
+        (
+            "---\r\nname: x\r\n---\r\nBody\r\n",
+            "---\r\nname: x\r\n---\r\n",
+            "name: x\r\n",
+        ),
+        ("---\na: 1\n...\nText\n", "---\na: 1\n...\n", "a: 1\n"),
+        (
+            "---\n# comment\n\n\"quoted key\": 1\n'single': 2\ntags:\n- a\n-\nnested:\n  child: |\n    Plain text\nempty:\n---\n",
+            "---\n# comment\n\n\"quoted key\": 1\n'single': 2\ntags:\n- a\n-\nnested:\n  child: |\n    Plain text\nempty:\n---\n",
+            "# comment\n\n\"quoted key\": 1\n'single': 2\ntags:\n- a\n-\nnested:\n  child: |\n    Plain text\nempty:\n",
+        ),
+    ] {
+        assert_eq!(body(source), Some((full, yaml)), "{source:?}");
+    }
+    let document =
+        Document::parse("---\nIntro para\n\n# Heading\n\nMore\n\n---\n\nEnd\n".into()).unwrap();
+    let titles: Vec<_> = document.headings().iter().map(|h| h.title()).collect();
+    assert_eq!(titles, ["Heading"]);
+    assert!(
+        !document
+            .blocks()
+            .iter()
+            .any(|block| matches!(block, Block::CodePage { .. }))
+    );
+    let document = Document::parse("---\nTitle\n---\n".into()).unwrap();
+    let titles: Vec<_> = document.headings().iter().map(|h| h.title()).collect();
+    assert_eq!(titles, ["Title"]);
 }

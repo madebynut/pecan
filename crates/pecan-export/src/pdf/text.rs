@@ -301,7 +301,8 @@ fn flatten(paragraph: &Paragraph<'_>) -> (String, Vec<(Range<usize>, usize)>) {
     (text, spans)
 }
 
-fn wide(character: char) -> bool {
+/// East Asian wide and fullwidth characters: CJK, kana, Hangul, fullwidth forms.
+pub(crate) fn wide(character: char) -> bool {
     matches!(character as u32,
         0x1100..=0x11FF | 0x2E80..=0x303E | 0x3040..=0x33FF | 0x3400..=0x4DBF
         | 0x4E00..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF

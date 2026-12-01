@@ -283,7 +283,7 @@ mod tests {
             }
             requests
         });
-        let client: Arc<dyn HttpClient> = crate::network::client();
+        let client: Arc<dyn HttpClient> = crate::network::local_client();
         let releases = futures_lite::future::block_on(fetch(client.clone(), &url)).unwrap();
         assert_eq!(newest(&version("1.0.0"), &releases), Some(version("9.0.0")));
         assert!(futures_lite::future::block_on(fetch(client, &url)).is_err());

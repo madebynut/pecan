@@ -1,6 +1,6 @@
 # GPUI Kit 0.9 dependency license additions
 
-GPUI Kit 0.9.0 uses the matching GPUI 0.3.11 snapshot. The following production dependencies are new to Pecan. Original license files are bundled where the tarball provides them; the objc2 binding uses its declared Apache-2.0 option. Benchmark-only packages in Cargo.lock are not enabled in the production dependency tree. GPUI Kit 0.10.0 with the GPUI 0.3.12 snapshot adds no package to Cargo.lock.
+GPUI Kit 0.9.0 uses the matching GPUI 0.3.11 snapshot. The following production dependencies are new to Pecan. Original license files are bundled where the tarball provides them; the objc2 binding uses its declared Apache-2.0 option. Benchmark-only packages in Cargo.lock are not enabled in the production dependency tree. GPUI Kit 0.10.0 with the GPUI 0.3.12 snapshot adds no package to Cargo.lock. GPUI Kit 0.12.0 with the GPUI 0.3.15 snapshot adds the `gpui-fast` crates to Cargo.lock only as an optional backend that Pecan does not enable; its new production dependency, xxhash-rust through notify 9, is listed in NOTICE-reviewed-dependencies.md.
 
 - `icu_locale_fallback-2.4.0-LICENSE.txt`
   Source: registry release icu_locale_fallback-2.4.0/LICENSE

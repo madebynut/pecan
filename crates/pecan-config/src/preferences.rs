@@ -338,19 +338,59 @@ pub(crate) fn write_target(path: &Path) -> std::io::Result<PathBuf> {
         _ => Ok(path.to_path_buf()),
     }
 }
-/// Copy a settings file that could not be read to `<name>.bak` beside it, before the
-/// next save replaces it with defaults, and return the copy's path.
+/// How many backups of unreadable settings are kept beside the file.
+const UNREADABLE_BACKUPS: usize = 5;
+
+/// Copy a settings file that could not be read beside it, before the next save
+/// replaces it with defaults, and return the copy's path.
+///
+/// The first copy is `<name>.bak`, later different ones `<name>.2.bak` up to
+/// `<name>.5.bak`, so a second corruption does not erase the first. A file equal
+/// to an existing backup is not copied again; once every slot holds a different
+/// file, the oldest backup is replaced.
 ///
 /// # Errors
 /// Returns the I/O error when the file cannot be copied.
 pub fn back_up_unreadable(path: &Path) -> std::io::Result<PathBuf> {
-    let mut name = path
+    let name = path
         .file_name()
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?
-        .to_os_string();
-    name.push(".bak");
-    let backup = path.with_file_name(name);
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let original = std::fs::read(path)?;
+    let mut oldest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for slot in 1..=UNREADABLE_BACKUPS {
+        let mut backup = name.to_os_string();
+        if slot > 1 {
+            backup.push(format!(".{slot}"));
+        }
+        backup.push(".bak");
+        let backup = path.with_file_name(backup);
+        match std::fs::read(&backup) {
+            Ok(existing) if existing == original => return Ok(backup),
+            Ok(_) => {
+                let modified = std::fs::metadata(&backup)?.modified()?;
+                if oldest.as_ref().is_none_or(|(time, _)| modified < *time) {
+                    oldest = Some((modified, backup));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return copy_backup(path, backup);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let (_, backup) = oldest.expect("at least one backup slot");
+    copy_backup(path, backup)
+}
+
+/// Copy `path` to `backup` and stamp the copy with the current time, because the
+/// platform copy may keep the original's modification time and slots are reused
+/// oldest first.
+fn copy_backup(path: &Path, backup: PathBuf) -> std::io::Result<PathBuf> {
     std::fs::copy(path, &backup)?;
+    // The copy is already safe; a read-only copy only makes slot reuse less exact.
+    if let Ok(file) = std::fs::File::options().write(true).open(&backup) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
     Ok(backup)
 }
 fn save(path: &Path, data: &PreferencesData) -> anyhow::Result<()> {
@@ -386,6 +426,46 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(backup).unwrap(),
             "{\"font_size\": 22,}"
+        );
+    }
+    #[test]
+    fn a_later_unreadable_file_keeps_earlier_backups() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("preferences.json");
+        std::fs::write(&path, "first,").unwrap();
+        let first = super::back_up_unreadable(&path).unwrap();
+        assert_eq!(
+            super::back_up_unreadable(&path).unwrap(),
+            first,
+            "the same file is not copied twice"
+        );
+        std::fs::write(&path, "second,").unwrap();
+        let second = super::back_up_unreadable(&path).unwrap();
+        assert_eq!(second, directory.path().join("preferences.json.2.bak"));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "first,");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "second,");
+        for index in 3..=super::UNREADABLE_BACKUPS {
+            std::fs::write(&path, format!("{index},")).unwrap();
+            super::back_up_unreadable(&path).unwrap();
+        }
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        std::fs::File::options()
+            .write(true)
+            .open(&second)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::write(&path, "newest,").unwrap();
+        assert_eq!(
+            super::back_up_unreadable(&path).unwrap(),
+            second,
+            "the oldest backup is reused"
+        );
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "first,");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "newest,");
+        assert_eq!(
+            std::fs::read_dir(directory.path()).unwrap().count(),
+            super::UNREADABLE_BACKUPS + 1
         );
     }
     #[cfg(unix)]

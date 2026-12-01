@@ -67,9 +67,7 @@ pub(crate) fn save_diagram(
     cx: &mut App,
     complete: impl FnOnce(Result<Option<PathBuf>>, &mut App) + 'static,
 ) {
-    let directory = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let directory = std::env::home_dir().unwrap_or_default();
     save(
         "Mermaid",
         &directory,
@@ -112,9 +110,9 @@ fn save<F, Fut>(
     let directory = if directory.is_absolute() {
         directory.to_path_buf()
     } else {
-        std::env::var_os("HOME").map_or_else(
+        std::env::home_dir().map_or_else(
             || std::env::current_dir().unwrap_or_default(),
-            |home| PathBuf::from(home).join("Documents"),
+            |home| home.join("Documents"),
         )
     };
     let prompt = cx.prompt_for_new_path(&directory, Some(&name));

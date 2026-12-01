@@ -95,6 +95,20 @@ fn prepare(document: &Document, preference: &str, cancel: &AtomicBool) -> Prepar
         });
         prepared.insert(key, output);
     };
+    // Front matter is shown exactly as written. A recorded `None` keeps reading cards and
+    // exports from formatting it; a YAML fence with the very same text shares that choice.
+    let bom = if source.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    if let Some((_, body)) = pecan_document::front_matter(source) {
+        let body = fence_body(&source[body.start + bom..body.end + bom]);
+        prepared.insert(
+            (Format::Yaml, *blake3::hash(body.as_bytes()).as_bytes()),
+            None,
+        );
+    }
     // Top-level cards borrow these exact bytes. CommonMark normalizes CRLF and
     // removes fence indentation, so parser text alone cannot key their source maps.
     for block in document.blocks() {
@@ -250,6 +264,31 @@ mod tests {
                 }
             }
             assert_eq!(source, original);
+        }
+    }
+    #[test]
+    fn front_matter_is_never_formatted() {
+        for source in [
+            "---\nreader:\n    port:   8080\n---\n\n```yaml\nother:\n    port:   1\n```\n",
+            "\u{feff}---\r\nreader:\r\n    port:   8080\r\n---\r\n\r\n```yaml\r\nother:\r\n    port:   1\r\n```\r\n",
+        ] {
+            let document = Document::parse(source.to_owned()).unwrap();
+            let prepared = prepare(&document, "2", &AtomicBool::new(false));
+            let snapshot = CodeSnapshot {
+                preference: "2".into(),
+                prepared: Some(Arc::new(prepared)),
+            };
+            let Block::CodePage { code, language, .. } = &document.blocks()[0] else {
+                panic!("front matter is the first card");
+            };
+            let matter = fence_body(&source[code.clone()]);
+            assert!(matches!(snapshot.lookup(language, matter, "2"), Some(None)));
+            let other = if source.contains('\r') {
+                "other:\r\n    port:   1"
+            } else {
+                "other:\n    port:   1"
+            };
+            assert!(snapshot.get("yaml", other).is_some(), "{source:?}");
         }
     }
     #[test]

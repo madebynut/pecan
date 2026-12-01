@@ -58,8 +58,7 @@ mod tests {
                 styles
                     .iter()
                     .find(|(range, _)| range.contains(&offset))
-                    .map(|(_, style)| *style)
-                    .unwrap_or_default()
+                    .map_or_else(Default::default, |(_, style)| *style)
             };
             let plain = at("普通正文");
             for token in [

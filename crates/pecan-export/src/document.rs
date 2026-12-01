@@ -9,7 +9,7 @@ use pecan_mermaid::Appearance;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     path::Path,
     sync::{Arc, LazyLock},
@@ -118,6 +118,16 @@ fn wrap_highlights(html: &str) -> String {
 pub(super) fn export_markdown(source: &str) -> std::borrow::Cow<'_, str> {
     // A byte order mark would turn a first-line heading or fence into text.
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    // Front matter (`SKILL.md`) prints as a YAML code block, not a heading.
+    match pecan_document::expand_front_matter(source) {
+        std::borrow::Cow::Borrowed(source) => expand_containers(source),
+        std::borrow::Cow::Owned(source) => {
+            std::borrow::Cow::Owned(expand_containers(&source).into_owned())
+        }
+    }
+}
+
+fn expand_containers(source: &str) -> std::borrow::Cow<'_, str> {
     let alerts = pecan_document::expand_alerts(source);
     if !alerts.contains(":::") {
         return alerts;
@@ -329,9 +339,11 @@ pub(super) async fn html(snapshot: &Snapshot, client: Arc<dyn HttpClient>) -> Re
                     }
                 }
                 let code = code.strip_suffix('\n').unwrap_or(&code);
-                let html = if language.eq_ignore_ascii_case("mermaid") {
+                let diagram = if language.eq_ignore_ascii_case("mermaid") {
                     let _permit = snapshot.diagrams.slots.acquire().await;
-                    let diagram = snapshot
+                    // A diagram the renderer rejects is exported as its source, like any
+                    // other code block, instead of failing the whole document.
+                    snapshot
                         .diagrams
                         .renderer
                         .render_with_fonts(
@@ -339,7 +351,11 @@ pub(super) async fn html(snapshot: &Snapshot, client: Arc<dyn HttpClient>) -> Re
                             Appearance::Light,
                             &snapshot.preferences.diagram_fonts(),
                         )
-                        .context("导出 Mermaid")?;
+                        .ok()
+                } else {
+                    None
+                };
+                let html = if let Some(diagram) = diagram {
                     let svg = STANDARD.encode(diagram.svg());
                     format!(
                         "<figure class=\"diagram\"><img alt=\"Mermaid 图表\" src=\"data:image/svg+xml;base64,{svg}\"></figure>"
@@ -367,34 +383,39 @@ pub(super) async fn html(snapshot: &Snapshot, client: Arc<dyn HttpClient>) -> Re
                     MathStyle::Inline
                 };
                 let _permit = snapshot.math.slots.acquire().await;
-                let formula = snapshot
-                    .math
-                    .renderer
-                    .render(
-                        source,
-                        Presentation {
-                            font: if snapshot.preferences.math_font == "modern" {
-                                MathFont::LatinModern
-                            } else {
-                                MathFont::StixTwo
-                            },
-                            style,
-                            font_size: snapshot.preferences.math_size.round() as u8,
-                            color: 0x242424,
+                let formula = snapshot.math.renderer.render(
+                    source,
+                    Presentation {
+                        font: if snapshot.preferences.math_font == "modern" {
+                            MathFont::LatinModern
+                        } else {
+                            MathFont::StixTwo
                         },
-                    )
-                    .context("导出 LaTeX")?;
-                let (width, height) = formula.dimensions();
-                let svg = STANDARD.encode(formula.svg());
-                let image = format!(
-                    "<img class=\"formula\" alt=\"{}\" width=\"{width}\" height=\"{height}\" style=\"vertical-align:-{}px\" src=\"data:image/svg+xml;base64,{svg}\">",
-                    escape(formula.speech()),
-                    height - formula.baseline()
+                        style,
+                        font_size: snapshot.preferences.math_size.round() as u8,
+                        color: 0x242424,
+                    },
                 );
-                let html = if style == MathStyle::Display {
-                    format!("<div class=\"display-math\">{image}</div>")
-                } else {
-                    image
+                let html = match formula {
+                    Ok(formula) => {
+                        let (width, height) = formula.dimensions();
+                        let svg = STANDARD.encode(formula.svg());
+                        let image = format!(
+                            "<img class=\"formula\" alt=\"{}\" width=\"{width}\" height=\"{height}\" style=\"vertical-align:-{}px\" src=\"data:image/svg+xml;base64,{svg}\">",
+                            escape(formula.speech()),
+                            height - formula.baseline()
+                        );
+                        if style == MathStyle::Display {
+                            format!("<div class=\"display-math\">{image}</div>")
+                        } else {
+                            image
+                        }
+                    }
+                    // A formula the renderer rejects keeps its LaTeX source as inline code.
+                    Err(_) => format!(
+                        "<code>{}</code>",
+                        escape(&math_source(source, style == MathStyle::Display))
+                    ),
                 };
                 insert(html, &mut events, &mut inserts, &mut insert_bytes)?;
             }
@@ -516,7 +537,7 @@ pub(super) async fn html(snapshot: &Snapshot, client: Arc<dyn HttpClient>) -> Re
             (!data || (element == "img" && attribute == "src")).then_some(Cow::Borrowed(value))
         })
         .url_relative(ammonia::UrlRelative::Custom(Box::new(fragment_url)));
-    let body = clean.clean(&body).to_string();
+    let body = clean.clean(&bounded_nesting(&body)).to_string();
     // Replace in one pass; repeated String::replace would copy every image for each formula.
     static PLACEHOLDERS: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#"<span data-pecan-export="([0-9a-f]{16})-(\d+)"></span>"#)
@@ -564,6 +585,165 @@ pub(super) async fn html(snapshot: &Snapshot, client: Arc<dyn HttpClient>) -> Re
     );
     ensure!(html.len() <= MAX_OUTPUT, "HTML 超过 128 MiB 导出预算");
     Ok(html)
+}
+
+/// Element nesting kept for the sanitizer. Its HTML parser checks element scope
+/// by walking the open-element stack, so each tag costs time proportional to the
+/// depth, and a deep document costs the square of it. Readers flatten far
+/// earlier anyway; 256 levels is far beyond any document written by hand.
+const MAX_HTML_DEPTH: usize = 256;
+
+/// Drop the start and end tags of elements nested deeper than [`MAX_HTML_DEPTH`],
+/// keeping their content in the innermost kept element. HTML within the limit is
+/// returned unchanged.
+///
+/// Elements whose end tag is optional (`p`, `li`, table cells …) do not count, as
+/// the parser closes them implicitly; neither do void and self-closed elements.
+/// shortcut: a light tokenizer, not the HTML tree builder; it can only miscount
+/// markup that already nests past the limit by its own count.
+fn bounded_nesting(html: &str) -> Cow<'_, str> {
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "keygen", "link", "meta",
+        "param", "source", "track", "wbr",
+    ];
+    const OPTIONAL_END: &[&str] = &[
+        "p", "li", "dt", "dd", "option", "optgroup", "tr", "td", "th", "thead", "tbody", "tfoot",
+        "colgroup", "caption", "rb", "rt", "rtc", "rp",
+    ];
+    // Their content is text up to the matching end tag.
+    const RAW_TEXT: &[&str] = &[
+        "script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes",
+    ];
+    let bytes = html.as_bytes();
+    let space = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c');
+    // Open elements: name and whether its start tag was dropped.
+    let mut stack: Vec<(String, bool)> = Vec::new();
+    let mut open: HashMap<String, usize> = HashMap::new();
+    let mut kept = 0;
+    let mut drops: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = html[at..].find('<') {
+        let start = at + offset;
+        let rest = &html[start..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            at = comment
+                .find("-->")
+                .map_or(html.len(), |end| start + 4 + end + 3);
+            continue;
+        }
+        let closing = rest.starts_with("</");
+        let name_start = start + if closing { 2 } else { 1 };
+        if !bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
+            if matches!(bytes.get(start + 1), Some(b'!' | b'?' | b'/')) {
+                // A doctype, processing instruction or bogus comment ends at `>`.
+                at = html[start..]
+                    .find('>')
+                    .map_or(html.len(), |end| start + end + 1);
+            } else {
+                at = start + 1;
+            }
+            continue;
+        }
+        let mut end = name_start;
+        while end < bytes.len() && !space(bytes[end]) && !matches!(bytes[end], b'/' | b'>') {
+            end += 1;
+        }
+        let name = html[name_start..end].to_ascii_lowercase();
+        // Find the tag's `>`, skipping quoted attribute values.
+        let mut cursor = end;
+        let mut self_closing = false;
+        let close = loop {
+            match bytes.get(cursor) {
+                None => break None,
+                Some(b'>') => break Some(cursor),
+                Some(b'=') => {
+                    cursor += 1;
+                    while cursor < bytes.len() && space(bytes[cursor]) {
+                        cursor += 1;
+                    }
+                    if let Some(&quote @ (b'"' | b'\'')) = bytes.get(cursor) {
+                        match html[cursor + 1..].find(char::from(quote)) {
+                            Some(offset) => cursor += offset + 2,
+                            None => break None,
+                        }
+                    }
+                    self_closing = false;
+                }
+                Some(&byte) => {
+                    self_closing = byte == b'/';
+                    cursor += 1;
+                }
+            }
+        };
+        // A tag cut off by the end of input is dropped by the parser itself.
+        let Some(close) = close else {
+            break;
+        };
+        let tag = start..close + 1;
+        at = close + 1;
+        if closing {
+            if open.get(&name).copied().unwrap_or(0) == 0 {
+                continue;
+            }
+            // Close every element above the match, like the parser's end-tag steps.
+            while let Some((top, dropped)) = stack.pop() {
+                if let Some(count) = open.get_mut(&top) {
+                    *count -= 1;
+                }
+                if !dropped {
+                    kept -= 1;
+                }
+                if top == name {
+                    if dropped {
+                        drops.push(tag);
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        if RAW_TEXT.contains(&name.as_str()) {
+            if !self_closing {
+                let mut search = at;
+                at = loop {
+                    let Some(offset) = html[search..].find("</") else {
+                        break html.len();
+                    };
+                    let candidate = search + offset;
+                    if html
+                        .get(candidate + 2..candidate + 2 + name.len())
+                        .is_some_and(|text| text.eq_ignore_ascii_case(&name))
+                    {
+                        break candidate;
+                    }
+                    search = candidate + 2;
+                };
+            }
+            continue;
+        }
+        if self_closing || VOID.contains(&name.as_str()) || OPTIONAL_END.contains(&name.as_str()) {
+            continue;
+        }
+        let dropped = kept >= MAX_HTML_DEPTH;
+        if dropped {
+            drops.push(tag);
+        } else {
+            kept += 1;
+        }
+        *open.entry(name.clone()).or_default() += 1;
+        stack.push((name, dropped));
+    }
+    if drops.is_empty() {
+        return Cow::Borrowed(html);
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut end = 0;
+    for drop in drops {
+        out.push_str(&html[end..drop.start]);
+        end = drop.end;
+    }
+    out.push_str(&html[end..]);
+    Cow::Owned(out)
 }
 
 /// Rewrite `style="text-align: left|center|right"` on a table cell into the
@@ -727,11 +907,16 @@ fn css_font(font: &str) -> String {
 }
 
 /// Copy image assets to a fresh companion directory without modifying the source file.
+///
+/// With `keep_unavailable`, remote and `data:` images keep their links without being
+/// downloaded, and a local image that cannot be copied keeps its original link instead of
+/// failing the export. Returns how many local image links were kept that way.
 pub(super) async fn markdown(
     snapshot: &Snapshot,
     path: &Path,
     client: Arc<dyn HttpClient>,
-) -> Result<()> {
+    keep_unavailable: bool,
+) -> Result<usize> {
     let source = snapshot.document.source();
     let parent = path.parent().context("Markdown 导出路径没有父目录")?;
     let mut assets = tempfile::Builder::new();
@@ -740,6 +925,9 @@ pub(super) async fn markdown(
     assets.permissions(super::shared_permissions(true));
     let assets = assets.tempdir_in(parent)?;
     let mut images = Images::new(&snapshot.directory, client);
+    if keep_unavailable {
+        images.keep_unavailable();
+    }
     let mut edits = Vec::new();
     let mut parser = Parser::new_ext(source, options()).into_offset_iter();
     // The lines of one HTML block, rewritten together so a tag may span lines.
@@ -765,6 +953,10 @@ pub(super) async fn markdown(
                     alt = Some(alt.map_or(inner.clone(), |alt| {
                         alt.start.min(inner.start)..alt.end.max(inner.end)
                     }));
+                }
+                if destination == *dest_url {
+                    // A kept link stays exactly as written.
+                    continue;
                 }
                 let alt = alt.map_or("", |alt| &source[alt]);
                 let title = if title.is_empty() {
@@ -798,7 +990,7 @@ pub(super) async fn markdown(
     if std::fs::read_dir(assets.path())?.next().is_some() {
         let _ = assets.keep();
     }
-    Ok(())
+    Ok(images.kept())
 }
 
 /// Rewrite the images of one buffered HTML block and record the edit.
@@ -868,6 +1060,29 @@ async fn rewrite_html_images(
                 Some(directory) => images.copy(&image.uri, directory).await?,
                 None => images.embed(&image.uri).await?,
             };
+            if assets.is_some() && uri == image.uri {
+                // A kept Markdown link stays exactly as written, attributes included.
+                output.push_str(tag.as_str());
+                end = tag.end();
+                continue;
+            }
+            // Markdown keeps the tag as written and changes only the `src` value.
+            // HTML rebuilds it: the sanitizer would otherwise see new attributes.
+            if assets.is_some()
+                && let Some((value, quoted)) = src_value(tag.as_str())
+            {
+                let original = tag.as_str();
+                output.push_str(&original[..value.start]);
+                if quoted {
+                    output.push_str(&escape(&uri));
+                } else {
+                    write!(output, "\"{}\"", escape(&uri))?;
+                }
+                output.push_str(&original[value.end..]);
+                end = tag.end();
+                ensure!(output.len() <= MAX_OUTPUT, "HTML 超过 128 MiB 导出预算");
+                continue;
+            }
             write!(
                 output,
                 "<img src=\"{}\" alt=\"{}\"",
@@ -890,6 +1105,65 @@ async fn rewrite_html_images(
     output.push_str(&raw[end..]);
     ensure!(output.len() <= MAX_OUTPUT, "HTML 超过 128 MiB 导出预算");
     Ok(output)
+}
+
+/// Byte range of the first `src` value in one `<img …>` tag, and whether it is
+/// quoted, following the HTML tokenizer's attribute states. The first of duplicate
+/// attributes wins, as in the tokenizer that read the image.
+fn src_value(tag: &str) -> Option<(std::ops::Range<usize>, bool)> {
+    let bytes = tag.as_bytes();
+    let space = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c');
+    let skip = |mut at: usize, also: &dyn Fn(u8) -> bool| {
+        while at < bytes.len() && (space(bytes[at]) || also(bytes[at])) {
+            at += 1;
+        }
+        at
+    };
+    let mut at = 4;
+    loop {
+        at = skip(at, &|byte| byte == b'/');
+        if at >= bytes.len() || bytes[at] == b'>' {
+            return None;
+        }
+        let name = at;
+        // A leading `=` belongs to the name.
+        at += 1;
+        while at < bytes.len() && !space(bytes[at]) && !matches!(bytes[at], b'/' | b'>' | b'=') {
+            at += 1;
+        }
+        let is_src = tag[name..at].eq_ignore_ascii_case("src");
+        let after_name = skip(at, &|_| false);
+        if bytes.get(after_name) != Some(&b'=') {
+            if is_src {
+                return None;
+            }
+            continue;
+        }
+        at = skip(after_name + 1, &|_| false);
+        let (value, quoted) = match bytes.get(at) {
+            Some(&quote @ (b'"' | b'\'')) => {
+                let close = tag[at + 1..].find(char::from(quote))? + at + 1;
+                ((at + 1)..close, true)
+            }
+            _ => {
+                let mut stop = at;
+                while stop < bytes.len() && !space(bytes[stop]) && bytes[stop] != b'>' {
+                    stop += 1;
+                }
+                (at..stop, false)
+            }
+        };
+        if is_src {
+            return Some((value, quoted));
+        }
+        at = value.end + usize::from(quoted);
+    }
+}
+
+/// LaTeX source with the delimiters it was written with, for formulas that cannot render.
+pub(crate) fn math_source(source: &str, display: bool) -> String {
+    let delimiter = if display { "$$" } else { "$" };
+    format!("{delimiter}{source}{delimiter}")
 }
 
 #[cfg(test)]
@@ -980,7 +1254,7 @@ mod tests {
                     .collect();
                 assert_eq!(actual, super::super::expected_code(width));
                 let path = directory.path().join("source.md");
-                markdown(&snapshot, &path, crate::network::client())
+                markdown(&snapshot, &path, crate::network::client(), false)
                     .await
                     .unwrap();
                 assert_eq!(
@@ -1048,7 +1322,7 @@ mod tests {
 
             let target = tempfile::tempdir().unwrap();
             let path = target.path().join("copy.md");
-            markdown(&snapshot, &path, crate::network::client())
+            markdown(&snapshot, &path, crate::network::client(), false)
                 .await
                 .unwrap();
             let exported = std::fs::read_to_string(&path).unwrap();
@@ -1365,6 +1639,7 @@ mod tests {
                 &snapshot(input, directory.path()),
                 &path,
                 crate::network::client(),
+                false,
             )
             .await
             .unwrap();
@@ -1394,6 +1669,107 @@ mod tests {
         });
     }
     #[test]
+    fn markdown_replaces_only_the_image_source_in_html_tags() {
+        futures_lite::future::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            image::DynamicImage::new_rgb8(1, 1)
+                .save(directory.path().join("a.png"))
+                .unwrap();
+            let tags = [
+                "<img src=\"a.png\" alt=\"图\" align=\"right\" title=\"标题 &amp; 说明\" class=\"hero\" style=\"border: 1px solid red\" width=\"120\">",
+                "<img  class='a b'  SRC='a.png'   title='单引号'  data-x=\"1\"/>",
+                "<img title=\"src=a.png\" data-src=\"x\" src = a.png height=40>",
+                "<img alt=\"多行\" src=\"a.png\"\n     width=\"60\" style='opacity:.5'>",
+            ];
+            let input = format!("{}\n\n段落 {} 行内。\n", tags.join("\n\n"), tags[1]);
+            let path = directory.path().join("saved.md");
+            markdown(
+                &snapshot(&input, directory.path()),
+                &path,
+                crate::network::client(),
+                false,
+            )
+            .await
+            .unwrap();
+            let output = std::fs::read_to_string(&path).unwrap();
+            let assets = std::fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .find(|name| name.starts_with("pecan-assets-"))
+                .unwrap();
+            let copied = format!("{assets}/image-1.png");
+            let expected: Vec<_> = [
+                format!("<img src=\"{copied}\" alt=\"图\" align=\"right\" title=\"标题 &amp; 说明\" class=\"hero\" style=\"border: 1px solid red\" width=\"120\">"),
+                format!("<img  class='a b'  SRC='{copied}'   title='单引号'  data-x=\"1\"/>"),
+                format!("<img title=\"src=a.png\" data-src=\"x\" src = \"{copied}\" height=40>"),
+                format!("<img alt=\"多行\" src=\"{copied}\"\n     width=\"60\" style='opacity:.5'>"),
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(
+                output,
+                format!("{}\n\n段落 {} 行内。\n", expected.join("\n\n"), expected[1])
+            );
+            assert_eq!(
+                src_value("<img src=\"a\" src='b'>"),
+                Some((10..11, true)),
+                "the first duplicate wins, as in the tokenizer"
+            );
+            assert_eq!(src_value("<img alt=\"src\">"), None);
+        });
+    }
+
+    #[test]
+    fn deeply_nested_raw_html_exports_quickly_and_keeps_its_text() {
+        futures_lite::future::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let depth = 200_000;
+            let source = format!("{}{}\n", "<div>字".repeat(depth), "</div>".repeat(depth));
+            let started = std::time::Instant::now();
+            let output = html(
+                &snapshot(&source, directory.path()),
+                crate::network::client(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "nesting is bounded before sanitizing: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(output.matches('字').count(), depth);
+            assert_eq!(output.matches("<div>").count(), MAX_HTML_DEPTH);
+            assert_eq!(output.matches("</div>").count(), MAX_HTML_DEPTH);
+        });
+    }
+
+    #[test]
+    fn html_within_the_nesting_limit_is_untouched() {
+        let within = format!(
+            "{}<p>a<p>b<li>c<br><img src=x><svg><g/></svg><!-- <div> --><script><div></script>{}",
+            "<div class=\"x\" title='>'>".repeat(MAX_HTML_DEPTH - 1),
+            "</div>".repeat(MAX_HTML_DEPTH - 1)
+        );
+        assert!(matches!(bounded_nesting(&within), Cow::Borrowed(_)));
+        // Siblings never add depth.
+        let siblings = "<span>a</span>".repeat(10_000);
+        assert!(matches!(bounded_nesting(&siblings), Cow::Borrowed(_)));
+        let deep = format!(
+            "{}x{}",
+            "<b>".repeat(MAX_HTML_DEPTH + 2),
+            "</b>".repeat(MAX_HTML_DEPTH + 2)
+        );
+        assert_eq!(
+            bounded_nesting(&deep),
+            format!(
+                "{}x{}",
+                "<b>".repeat(MAX_HTML_DEPTH),
+                "</b>".repeat(MAX_HTML_DEPTH)
+            )
+        );
+    }
+
+    #[test]
     fn markdown_keeps_image_alt_text_as_written_inside_tables() {
         futures_lite::future::block_on(async {
             let directory = tempfile::tempdir().unwrap();
@@ -1406,6 +1782,7 @@ mod tests {
                 &snapshot(input, directory.path()),
                 &path,
                 crate::network::client(),
+                false,
             )
             .await
             .unwrap();
@@ -1430,6 +1807,7 @@ mod tests {
                 &snapshot("![missing](missing.png)", directory.path()),
                 &path,
                 crate::network::client(),
+                false,
             )
             .await;
             assert!(result.is_err());
@@ -1437,6 +1815,64 @@ mod tests {
             assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
         });
     }
+    #[test]
+    fn kept_links_survive_missing_and_remote_images() {
+        futures_lite::future::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            image::DynamicImage::new_rgb8(1, 1)
+                .save(directory.path().join("present.png"))
+                .unwrap();
+            let kept = "![missing](missing.png)\n\n![remote](https://example.invalid/remote.png \"t\")\n\n<p align=\"center\"><img class=\"wide\" src=\"gone.png\"></p>\n";
+            let source = format!("{kept}\n![present](present.png)\n");
+            let target = tempfile::tempdir().unwrap();
+            let path = target.path().join("copy.md");
+            // The address cannot resolve, so a download attempt would fail the export.
+            let count = markdown(
+                &snapshot(&source, directory.path()),
+                &path,
+                crate::network::client(),
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(count, 2);
+            let output = std::fs::read_to_string(&path).unwrap();
+            assert!(output.starts_with(kept), "{output}");
+            assert!(output.contains("![present](<pecan-assets-"), "{output}");
+        });
+    }
+    #[test]
+    fn invalid_formulas_and_diagrams_export_as_their_source() {
+        let source = "公式 $\\foo$ 与 $x^2$\n\n$$\\unknowncommand$$\n\n```mermaid\nnot a diagram at all\n```\n";
+        let directory = tempfile::tempdir().unwrap();
+        let html = futures_lite::future::block_on(html(
+            &snapshot(source, directory.path()),
+            crate::network::client(),
+        ))
+        .unwrap();
+        assert!(html.contains("<code>$\\foo$</code>"), "{html}");
+        assert!(html.contains("<code>$$\\unknowncommand$$</code>"), "{html}");
+        assert!(html.contains("not a diagram at all"), "{html}");
+        assert!(
+            html.contains("class=\"formula\""),
+            "valid formulas still render"
+        );
+        for format in [
+            super::super::DocumentFormat::Word,
+            super::super::DocumentFormat::Pdf,
+        ] {
+            let path = directory.path().join(format!("out.{}", format.extension()));
+            futures_lite::future::block_on(super::super::write_document(
+                snapshot(source, directory.path()),
+                format,
+                &path,
+                crate::network::client(),
+            ))
+            .unwrap_or_else(|error| panic!("{format:?}: {error:#}"));
+            assert!(path.metadata().unwrap().len() > 0);
+        }
+    }
+
     #[test]
     #[ignore = "Exports an external local regression document through the Rust exporters"]
     fn real_document_exports() {

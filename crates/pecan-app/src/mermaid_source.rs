@@ -20,10 +20,16 @@ pub(crate) fn editor(
     window: &mut Window,
     cx: &mut Context<EditorState>,
 ) -> EditorState {
+    // Same layout as fenced code: every line laid out at full height, no inner
+    // vertical scrolling, so the document keeps the wheel.
     let mut editor = EditorState::new(window, cx)
+        .context_menu(false)
         .language("mermaid")
+        .line_number(false)
         .folding(false)
-        .default_value(source.to_owned());
+        .soft_wrap(false)
+        .scroll_beyond_last_line(Some(0))
+        .default_value(display(source).to_owned());
     editor.set_highlighter_factory(
         Rc::new(|language| {
             (language == "mermaid")
@@ -32,6 +38,23 @@ pub(crate) fn editor(
         cx,
     );
     editor
+}
+
+/// Diagram text without the newline that precedes the closing fence.
+pub(crate) fn display(source: &str) -> &str {
+    source
+        .strip_suffix("\r\n")
+        .or_else(|| source.strip_suffix('\n'))
+        .unwrap_or(source)
+}
+
+/// Rows the readonly source view needs to show every line.
+pub(crate) fn lines(source: &str) -> usize {
+    display(source)
+        .bytes()
+        .filter(|&byte| byte == b'\n')
+        .count()
+        + 1
 }
 
 impl MermaidHighlighter {

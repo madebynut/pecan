@@ -25,6 +25,16 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+      # Release bundles ship licenses/THIRD-PARTY-LICENSES.md; it must match Cargo.lock.
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: Third-party licenses are current
+        run: |
+          cargo fetch --locked
+          cargo about generate --frozen --all-features --fail -m crates/pecan-app/Cargo.toml about.hbs -o licenses/THIRD-PARTY-LICENSES.md
+          git diff --exit-code -- licenses/THIRD-PARTY-LICENSES.md
   test:
     name: ${{ matrix.platform }}
     strategy:

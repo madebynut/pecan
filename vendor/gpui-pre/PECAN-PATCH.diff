@@ -3,10 +3,10 @@
 @@ -2,18 +2,16 @@
      AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
      Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
-     Interactivity, IntoElement, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource,
--    SharedString, SharedUri, StyleRefinement, Styled, Task, Window, decode_gif_image,
--    decode_static_image, decode_webp_image, px,
-+    SharedString, SharedUri, StyleRefinement, Styled, Task, Window, px,
+     Interactivity, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource, SharedString,
+-    SharedUri, StyleRefinement, Styled, Task, Window, decode_gif_image, decode_static_image,
+-    decode_webp_image, px,
++    SharedUri, StyleRefinement, Styled, Task, Window, px,
  };
  use anyhow::Result;
  
@@ -22,7 +22,7 @@
      ops::{Deref, DerefMut},
      path::{Path, PathBuf},
      str::FromStr,
-@@ -627,7 +625,7 @@
+@@ -619,7 +617,7 @@
          let asset_source = cx.asset_source().clone();
          async move {
              let bytes = match source.clone() {
@@ -31,7 +31,7 @@
                  Resource::Uri(uri) => {
                      use anyhow::Context as _;
                      use futures::AsyncReadExt as _;
-@@ -637,7 +635,12 @@
+@@ -629,7 +627,12 @@
                          .await
                          .with_context(|| format!("loading image asset from {uri:?}"))?;
                      let mut body = Vec::new();
@@ -45,7 +45,7 @@
                      if !response.status().is_success() {
                          let mut body = String::from_utf8_lossy(&body).into_owned();
                          let first_line = body.lines().next().unwrap_or("").trim_end();
-@@ -653,6 +656,7 @@
+@@ -645,6 +648,7 @@
                  Resource::Embedded(path) => {
                      let data = asset_source.load(&path).ok().flatten();
                      if let Some(data) = data {
@@ -53,7 +53,7 @@
                          data.to_vec()
                      } else {
                          return Err(ImageCacheError::Asset(
-@@ -663,11 +667,7 @@
+@@ -655,11 +659,7 @@
              };
  
              if let Ok(format) = image::guess_format(&bytes) {
@@ -77,7 +77,7 @@
  };
  use anyhow::Context as _;
  use gpui_util::ResultExt;
-@@ -628,6 +628,9 @@
+@@ -596,6 +596,9 @@
      truncate_width: Option<Pixels>,
      size: Option<Size<Pixels>>,
      bounds: Option<Bounds<Pixels>>,
@@ -86,28 +86,30 @@
 +    first_ink: Option<Option<(Pixels, Pixels)>>,
  }
  
- impl TextLayout {
-@@ -761,6 +764,9 @@
-                         truncate_width,
-                         size: Some(Size::default()),
-                         bounds: None,
-+                        natural_lines: None,
-+                        justification: None,
-+                        first_ink: None,
-                     });
-                     return Size::default();
-                 };
-@@ -780,6 +786,9 @@
-                     truncate_width,
-                     size: Some(size),
-                     bounds: None,
-+                    natural_lines: None,
-+                    justification: None,
-+                    first_ink: None,
-                 });
- 
-                 size
-@@ -794,6 +803,217 @@
+ /// What a text element's size depends on, and where its measurement is stored for
+@@ -780,6 +783,9 @@
+                 truncate_width,
+                 size: Some(size),
+                 bounds: None,
++                natural_lines: None,
++                justification: None,
++                first_ink: None,
+             });
+         }
+         size
+@@ -804,6 +810,11 @@
+             truncate_width: self.truncate_width,
+             size: self.size,
+             bounds: None,
++            // Copy the natural positions too: a copy that kept only justified lines
++            // would treat them as natural and expand them again at another width.
++            natural_lines: self.natural_lines.clone(),
++            justification: self.justification,
++            first_ink: self.first_ink,
+         }
+     }
+ }
+@@ -862,8 +873,219 @@
              .with_context(|| format!("measurement has not been performed on {text}"))
              .unwrap();
          element_state.bounds = Some(bounds);
@@ -213,8 +215,8 @@
 +    /// Justifies one already-wrapped fragment without reshaping or changing its source indices.
 +    pub fn justify_single_line(&self, width: Pixels) {
 +        self.set_justification(width, true);
-+    }
-+
+     }
+ 
 +    /// Restores the natural positions when a retained layout is used without justification.
 +    pub fn clear_justification(&self) {
 +        if let Some(state) = self.0.borrow_mut().as_mut() {
@@ -322,9 +324,11 @@
 +        if let Some(bounds) = &mut state.bounds {
 +            bounds.size.width = bounds.size.width.max(width);
 +        }
-     }
- 
++    }
++
      fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
+         self.paint_lines(TextPaintPass::All, window, cx)
+             .with_context(|| format!("failed to paint {text}"))
 --- a/src/gpui.rs
 +++ b/src/gpui.rs
 @@ -38,6 +38,7 @@
@@ -500,7 +504,7 @@
  use std::ops;
  use std::time::Duration;
  use std::{
-@@ -3358,79 +3355,8 @@
+@@ -3457,79 +3454,8 @@
      pub bytes: Vec<u8>,
      /// The unique ID for the image
      pub id: u64,
@@ -580,7 +584,7 @@
  impl Hash for Image {
      fn hash<H: Hasher>(&self, state: &mut H) {
          state.write_u64(self.id);
-@@ -3468,6 +3394,15 @@
+@@ -3567,6 +3493,15 @@
              .and_then(|result| result.ok())
      }
  
@@ -596,7 +600,7 @@
      /// Use the GPUI `get_asset` API to make this image renderable
      pub fn get_render_image(
          self: Arc<Self>,
-@@ -3493,20 +3428,27 @@
+@@ -3592,20 +3527,27 @@
  
      /// Convert the clipboard image to an `ImageData` object.
      pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
@@ -663,7 +667,7 @@
          self.style().grid_rows = Some(GridTemplate {
 --- a/src/svg_renderer.rs
 +++ b/src/svg_renderer.rs
-@@ -188,7 +188,72 @@
+@@ -223,7 +223,72 @@
  
      /// Parses SVG data into a [`ParsedSvg`] that can be rasterized at any scale.
      pub fn parse_svg(&self, bytes: &[u8]) -> Result<ParsedSvg, usvg::Error> {
@@ -736,8 +740,8 @@
 +        Ok(ParsedSvg(tree))
      }
  
-     /// Rasterizes a previously parsed SVG into an image buffer.
-@@ -262,11 +327,35 @@
+     /// Returns the advance of `text` drawn by this renderer as a single line of SVG `<text>`.
+@@ -320,11 +385,35 @@
      }
  
      fn render_pixmap(&self, bytes: &[u8], size: SvgSize) -> Result<Pixmap, usvg::Error> {
@@ -775,7 +779,7 @@
  fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Error> {
      // Cap the size of the rendered pixmap to avoid texture allocation panics
      // Related issue: #56466
-@@ -293,6 +382,13 @@
+@@ -351,6 +440,13 @@
      height *= scale;
  
      // Render the SVG to a pixmap with the specified width and height.
@@ -789,7 +793,7 @@
      let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
          .ok_or(usvg::Error::InvalidSize)?;
  
-@@ -312,10 +408,11 @@
+@@ -503,10 +599,11 @@
          "fonts/lilex/Lilex-Regular.ttf",
      ];
      for path in font_paths {
@@ -803,10 +807,12 @@
          }
      }
  }
-@@ -523,3 +620,33 @@
-         );
-     }
- }
+@@ -884,5 +981,35 @@
+             (Some(first), Some(last)) => (last - first + 1) as f32,
+             _ => 0.,
+         })
++    }
++}
 +
 +fn check_embedded_images(group: &usvg::Group, total: &mut u64) -> Result<(), usvg::Error> {
 +    for node in group.children() {
@@ -834,21 +840,21 @@
 +            }
 +        });
 +        result?;
-+    }
+     }
 +    Ok(())
-+}
+ }
 --- a/src/taffy.rs
 +++ b/src/taffy.rs
 @@ -2,7 +2,7 @@
-     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
-     Style, Window, size,
+     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
+     Point, Size, Style, Window, size,
      util::{
 -        ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
 +        ceil_to_device_pixel, round_position_to_device_pixel, round_stroke_to_device_pixel,
          round_to_device_pixel,
      },
  };
-@@ -295,9 +295,12 @@
+@@ -578,9 +578,12 @@
      // by `scale_factor`, so that snapping targets physical pixels. Bounds
      // are divided by `scale_factor` before being returned to GPUI.
      //
@@ -863,7 +869,7 @@
      //
      // Pixel snapping is done in two phases:
      //
-@@ -380,8 +383,8 @@
+@@ -663,8 +666,8 @@
  
          let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
          let snapped_bounds = Bounds::from_corners(
@@ -874,7 +880,7 @@
          );
  
          let bounds = (snapped_bounds / scale_factor).map(Pixels);
-@@ -479,6 +482,19 @@
+@@ -858,6 +861,19 @@
                              vec![minmax(min_content(), fr(1.0_f32))],
                          )]
                      }
@@ -896,7 +902,7 @@
                          vec![repeat(
 --- a/src/text_system.rs
 +++ b/src/text_system.rs
-@@ -391,6 +391,20 @@
+@@ -392,6 +392,20 @@
              .platform_text_system
              .glyph_for_char(font_id, character)
              .with_context(|| format!("glyph not found for character '{character}'"))?;
@@ -919,7 +925,7 @@
              .typographic_bounds(font_id, glyph_id)?;
 --- a/src/text_system/line.rs
 +++ b/src/text_system/line.rs
-@@ -439,7 +439,7 @@
+@@ -444,7 +444,7 @@
  }
  
  /// A line of text that has been shaped, decorated, and wrapped by the text layout system.
@@ -975,7 +981,7 @@
      #[test]
 --- a/src/window.rs
 +++ b/src/window.rs
-@@ -77,7 +77,8 @@
+@@ -82,7 +82,8 @@
  use self::a11y::ROOT_NODE_ID;
  use crate::util::{
      atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
@@ -985,7 +991,7 @@
  };
  pub use prompts::*;
  
-@@ -2181,6 +2182,11 @@
+@@ -2234,6 +2235,11 @@
          platform_window.on_active_status_change(Box::new({
              let mut cx = cx.to_async();
              move |active| {
@@ -997,7 +1003,7 @@
                  handle
                      .update(&mut cx, |_, window, cx| {
                          window.active.set(active);
-@@ -3444,7 +3450,7 @@
+@@ -3629,7 +3635,7 @@
              thickness
          };
          Bounds {
@@ -1006,7 +1012,7 @@
              size: size(self.snap_stroke(width), height),
          }
      }
-@@ -3524,10 +3530,10 @@
+@@ -3709,10 +3715,10 @@
      #[inline]
      fn snap_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
          let scale_factor = self.scale_factor();
@@ -1021,7 +1027,7 @@
          Bounds::from_corners(
              point(ScaledPixels(left), ScaledPixels(top)),
              point(ScaledPixels(right), ScaledPixels(bottom)),
-@@ -5044,7 +5050,7 @@
+@@ -5292,7 +5298,7 @@
          let scale_factor = self.scale_factor();
          let height = style.thickness;
          let bounds = Bounds {
@@ -1030,7 +1036,7 @@
              size: size(self.snap_stroke(width), self.snap_stroke(height)),
          };
          let opacity = self.element_opacity();
-@@ -5532,7 +5538,9 @@
+@@ -5887,7 +5893,9 @@
              .unwrap()
              .layout_bounds(layout_id, scale_factor)
              .map(Into::into);

@@ -1,6 +1,6 @@
 --- a/src/parser/mod.rs
 +++ b/src/parser/mod.rs
-@@ -166,11 +166,16 @@
+@@ -180,11 +180,16 @@
  pub fn decompress_svgz(data: &[u8]) -> Result<Vec<u8>, Error> {
      use std::io::Read;
  
@@ -21,23 +21,23 @@
  
 --- a/src/text/layout.rs
 +++ b/src/text/layout.rs
-@@ -899,6 +899,7 @@
-             font,
-             span.small_caps,
-             span.apply_kerning,
+@@ -951,6 +951,7 @@
+             &span.font.variations,
+             span.font_size.get(),
+             span.font_optical_sizing,
 +            span,
              resolver,
              fontdb,
          );
-@@ -1281,6 +1282,7 @@
-     font: Arc<ResolvedFont>,
-     small_caps: bool,
-     apply_kerning: bool,
+@@ -1364,6 +1365,7 @@
+     variations: &[crate::FontVariation],
+     font_size: f32,
+     font_optical_sizing: crate::FontOpticalSizing,
 +    span: &TextSpan,
      resolver: &FontResolver,
      fontdb: &mut Arc<fontdb::Database>,
  ) -> Vec<Glyph> {
-@@ -1294,7 +1296,10 @@
+@@ -1386,7 +1388,10 @@
      'outer: loop {
          let mut missing = None;
          for glyph in &glyphs {
@@ -49,7 +49,7 @@
                  missing = Some(glyph.byte_idx.char_from(text));
                  break;
              }
-@@ -1349,7 +1354,7 @@
+@@ -1444,7 +1449,7 @@
  
      // Warn about missing glyphs.
      for glyph in &glyphs {

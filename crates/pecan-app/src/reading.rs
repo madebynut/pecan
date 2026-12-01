@@ -482,10 +482,55 @@ impl DocumentView {
                         !matches!(self.document.blocks()[index], Block::CodePage { .. }),
                         |row| row.py_2(),
                     )
+                    .when_some(
+                        heading_space(&self.document, index, prefs.font_size as f32),
+                        |row, space| row.pt(px(ROW_PAD + space)),
+                    )
                     .child(element),
             )
             .into_any_element()
     }
+}
+
+/// Vertical padding of a document row (`py_2`).
+const ROW_PAD: f32 = 8.;
+
+/// Extra room above a row that opens with a top-level heading. Every such
+/// heading starts its own row, so TextView sees it as first and adds nothing;
+/// this restores the exports' section spacing (1.6 em, H1 0.9 em). After a
+/// heading-only row the two headings stay close, as inside one TextView.
+fn heading_space(document: &Document, index: usize, body: f32) -> Option<f32> {
+    use crate::presentation::{HEADING_BOTTOM, heading_scale, heading_top};
+    let blocks = document.blocks();
+    let Block::Markdown { source } = blocks.get(index)? else {
+        return None;
+    };
+    if index == 0 {
+        return None;
+    }
+    let headings = document.headings();
+    let at = headings.partition_point(|h| h.source_range().start < source.start);
+    let heading = headings
+        .get(at)
+        .filter(|h| h.source_range().start == source.start)?;
+    let size = body * heading_scale(heading.level());
+    let previous = match &blocks[index - 1] {
+        Block::Markdown { source: prev } => headings[..at].last().filter(|h| {
+            h.source_range().start == prev.start
+                && document
+                    .source()
+                    .get(h.source_range().end..prev.end)
+                    .is_some_and(|rest| rest.trim().is_empty())
+        }),
+        _ => None,
+    };
+    let target = match previous {
+        Some(prev) => body * heading_scale(prev.level()) * HEADING_BOTTOM + size * 0.25,
+        None => size * heading_top(heading.level()),
+    };
+    // The previous row's bottom padding and this row's top padding already count.
+    let space = target - 2. * ROW_PAD;
+    (space > 0.).then_some(space)
 }
 
 /// Byte where the Markdown actually given to the row begins.

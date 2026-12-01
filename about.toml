@@ -1,0 +1,48 @@
+# License notices for every third-party crate compiled into the application,
+# written to licenses/THIRD-PARTY-LICENSES.md by cargo-about (https://github.com/EmbarkStudios/cargo-about).
+# Regenerate after any Cargo.lock change; CI fails when the file is stale. `--frozen`
+# reads license texts from the downloaded crate sources only, so the output is reproducible:
+#   cargo about generate --frozen --all-features --fail -m crates/pecan-app/Cargo.toml about.hbs -o licenses/THIRD-PARTY-LICENSES.md
+
+# Keep in sync with `licenses.allow` in deny.toml.
+accepted = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+# The release targets built by .github/workflows/ci.yml.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+
+# Only code that ships in the binary needs a notice.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# Pecan's own crates are covered by LICENSE and NOTICE at the repository root.
+private = { ignore = true }
+
+# The crate ships an MIT LICENSE file but no `license` field in its manifest (see deny.toml).
+[tree-sitter-graphql.clarify]
+license = "MIT"
+[[tree-sitter-graphql.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "5ea7d9ec06cb21ca0a800b69cd954e346bafba94620eb115c4b1fead3f3b30f8"

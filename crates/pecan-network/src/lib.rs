@@ -1,5 +1,9 @@
 //! Bounded asynchronous networking shared by Markdown and Quick Look images.
-use std::{sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result, ensure};
 use futures_lite::AsyncReadExt as _;
@@ -14,22 +18,47 @@ pub struct Client {
     executor: tokio::runtime::Handle,
     client: reqwest::Client,
     slots: Arc<async_lock::Semaphore>,
+    local: bool,
 }
 
 impl Client {
-    /// Create one network worker and a pooled, bounded TLS client.
+    /// Create one network worker and a pooled, bounded TLS client that only reaches the
+    /// public internet.
+    ///
+    /// Document images load without a click, so neither the URL, a redirect nor the
+    /// addresses a hostname resolves to may point at this computer or the local network
+    /// (a router, a printer, a cloud metadata endpoint).
     /// # Errors
     /// Returns an error if the executor or TLS client cannot be constructed.
     pub fn new() -> Result<Self, NetworkError> {
+        Self::build(false)
+    }
+
+    /// Like [`Client::new`], but also reaches loopback and local network addresses.
+    ///
+    /// Only for trusted endpoints such as test servers; never for document content.
+    /// # Errors
+    /// Returns an error if the executor or TLS client cannot be constructed.
+    pub fn with_local_network() -> Result<Self, NetworkError> {
+        Self::build(true)
+    }
+
+    fn build(local: bool) -> Result<Self, NetworkError> {
         // Finish fallible TLS setup before owning a runtime, so an error cannot
         // invoke Tokio's blocking destructor inside the caller's executor.
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .user_agent(concat!("Pecan/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
-            .redirect_policy(redirect_policy(10))
+            .redirect_policy(redirect_policy(10, local))
             .pool_max_idle_per_host(2)
-            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(30));
+        if !local {
+            // Filtering resolved addresses also covers DNS rebinding: the connection
+            // uses exactly the addresses that passed the check.
+            builder = builder.dns_resolver(Arc::new(PublicResolver));
+        }
+        let client = builder
             .build()
             .context("creating TLS client")
             .map_err(NetworkError::new)?;
@@ -45,6 +74,7 @@ impl Client {
             runtime: Some(runtime),
             client,
             slots: Arc::new(async_lock::Semaphore::new(2)),
+            local,
         })
     }
 }
@@ -71,13 +101,19 @@ impl HttpClient for Client {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response<AsyncBody>>> + Send>> {
         let client = self.client.clone();
         let slots = self.slots.clone();
+        let local = self.local;
         let job = CancelOnDrop(self.executor.spawn(async move {
             let _permit = slots.acquire().await;
             let (parts, body) = request.into_parts();
+            let url = url::Url::parse(&parts.uri.to_string()).context("invalid URL")?;
+            ensure!(
+                local || !is_internal(&url),
+                "refusing a request to a local network address"
+            );
             let redirect = match parts.extensions.get::<RedirectPolicy>() {
                 Some(RedirectPolicy::NoFollow) => reqwest::redirect::Policy::none(),
-                Some(RedirectPolicy::FollowLimit(count)) => redirect_policy(*count as usize),
-                _ => redirect_policy(10),
+                Some(RedirectPolicy::FollowLimit(count)) => redirect_policy(*count as usize, local),
+                _ => redirect_policy(10, local),
             };
             let timeout = parts
                 .extensions
@@ -94,7 +130,7 @@ impl HttpClient for Client {
                 "request exceeds 16 MiB"
             );
             let mut response = client
-                .request(parts.method, parts.uri.to_string())
+                .request(parts.method, url)
                 .headers(parts.headers)
                 .body(payload)
                 .redirect_policy(redirect)
@@ -128,19 +164,19 @@ impl HttpClient for Client {
     }
 }
 
-/// Follow at most `limit` redirects that neither downgrade HTTPS nor leave the public internet.
+/// Follow at most `limit` redirects that neither downgrade HTTPS nor, unless `local`,
+/// reach the local network.
 ///
-/// Document images load without a click, so a public URL must not be able to bounce the
-/// request to a router, a cloud metadata endpoint or another service on the local network.
-/// Hostnames are not resolved here; only address literals and `localhost` are recognized.
-fn redirect_policy(limit: usize) -> reqwest::redirect::Policy {
+/// Only address literals and `localhost` are recognized here; [`PublicResolver`] checks
+/// the addresses that hostnames resolve to.
+fn redirect_policy(limit: usize, local: bool) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() > limit {
             return attempt.error("too many redirects");
         }
-        let decision = match (attempt.previous().first(), attempt.previous().last()) {
-            (Some(origin), Some(previous)) => redirect_allowed(origin, previous, attempt.url()),
-            _ => Ok(()),
+        let decision = match attempt.previous().last() {
+            Some(previous) => redirect_allowed(previous, attempt.url(), local),
+            None => Ok(()),
         };
         match decision {
             Ok(()) => attempt.follow(),
@@ -150,42 +186,97 @@ fn redirect_policy(limit: usize) -> reqwest::redirect::Policy {
 }
 
 fn redirect_allowed(
-    origin: &url::Url,
     previous: &url::Url,
     target: &url::Url,
+    local: bool,
 ) -> Result<(), &'static str> {
     if previous.scheme() == "https" && target.scheme() != "https" {
         return Err("refusing a redirect from HTTPS to an insecure URL");
     }
-    if is_internal(target) && !is_internal(origin) {
-        return Err("refusing a redirect from a public host to a local network address");
+    if !local && is_internal(target) {
+        return Err("refusing a redirect to a local network address");
     }
     Ok(())
 }
 
-fn is_internal(url: &url::Url) -> bool {
-    use std::net::{Ipv4Addr, Ipv6Addr};
+/// Resolves hostnames with the system resolver and drops local network addresses.
+#[derive(Debug)]
+struct PublicResolver;
+
+impl reqwest::dns::Resolve for PublicResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|address| !internal_ip(address.ip()))
+                .collect();
+            if addresses.is_empty() {
+                return Err(format!("{host} resolves only to local network addresses").into());
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Whether an address belongs to this computer, the local network or a reserved range
+/// that must never be contacted on a document's behalf.
+fn internal_ip(ip: IpAddr) -> bool {
     fn v4(ip: Ipv4Addr) -> bool {
-        let [a, b, ..] = ip.octets();
+        let [a, b, c, _] = ip.octets();
         ip.is_loopback()
             || ip.is_private()
             || ip.is_link_local()
-            || ip.is_unspecified()
             || ip.is_broadcast()
+            || ip.is_multicast()
+            // "This network", 0.0.0.0/8.
+            || a == 0
             // Carrier-grade NAT, 100.64.0.0/10.
             || (a == 100 && (64..128).contains(&b))
+            // IETF protocol assignments, 192.0.0.0/24.
+            || (a == 192 && b == 0 && c == 0)
+            // Benchmarking, 198.18.0.0/15.
+            || (a == 198 && (b & 0xfe) == 18)
+            // Reserved, 240.0.0.0/4.
+            || a >= 240
     }
     fn v6(ip: Ipv6Addr) -> bool {
-        let first = ip.segments()[0];
+        let segments = ip.segments();
+        let first = segments[0];
+        let embedded = |high: u16, low: u16| {
+            v4(Ipv4Addr::new(
+                (high >> 8) as u8,
+                high as u8,
+                (low >> 8) as u8,
+                low as u8,
+            ))
+        };
         ip.is_loopback()
             || ip.is_unspecified()
+            || ip.is_multicast()
+            // Unique local, fc00::/7.
             || (first & 0xfe00) == 0xfc00
+            // Link-local fe80::/10 and the deprecated site-local fec0::/10.
             || (first & 0xffc0) == 0xfe80
+            || (first & 0xffc0) == 0xfec0
             || ip.to_ipv4_mapped().is_some_and(v4)
+            // IPv4-compatible ::a.b.c.d.
+            || (segments[..6] == [0; 6] && embedded(segments[6], segments[7]))
+            // NAT64, 64:ff9b::/96.
+            || (segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && embedded(segments[6], segments[7]))
+            // 6to4, 2002::/16, embeds an IPv4 address.
+            || (first == 0x2002 && embedded(segments[1], segments[2]))
     }
+    match ip {
+        IpAddr::V4(ip) => v4(ip),
+        IpAddr::V6(ip) => v6(ip),
+    }
+}
+
+fn is_internal(url: &url::Url) -> bool {
     match url.host() {
-        Some(url::Host::Ipv4(ip)) => v4(ip),
-        Some(url::Host::Ipv6(ip)) => v6(ip),
+        Some(url::Host::Ipv4(ip)) => internal_ip(ip.into()),
+        Some(url::Host::Ipv6(ip)) => internal_ip(ip.into()),
         Some(url::Host::Domain(domain)) => {
             let domain = domain.trim_end_matches('.');
             domain.eq_ignore_ascii_case("localhost")
@@ -222,7 +313,7 @@ impl NetworkError {
 mod tests {
     use super::*;
     fn client() -> Arc<dyn HttpClient> {
-        Arc::new(Client::new().unwrap())
+        Arc::new(Client::with_local_network().unwrap())
     }
     use std::{
         io::{Read, Write},
@@ -242,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn redirects_cannot_downgrade_or_reach_the_local_network_from_public_hosts() {
+    fn redirects_cannot_downgrade_or_reach_the_local_network() {
         let url = |text: &str| url::Url::parse(text).unwrap();
         let public = url("https://example.com/a.png");
         for target in [
@@ -256,17 +347,67 @@ mod tests {
             "https://[::ffff:127.0.0.1]/a.png",
             "https://localhost/a.png",
             "https://printer.localhost/a.png",
+            "https://0.1.2.3/a.png",
+            "https://198.18.0.1/a.png",
+            "https://224.0.0.1/a.png",
+            "https://255.255.255.254/a.png",
+            "https://[ff02::1]/a.png",
+            "https://[fec0::1]/a.png",
+            "https://[::127.0.0.1]/a.png",
+            "https://[64:ff9b::a00:1]/a.png",
+            "https://[2002:c0a8:101::1]/a.png",
         ] {
             assert!(
-                redirect_allowed(&public, &public, &url(target)).is_err(),
+                redirect_allowed(&public, &url(target), false).is_err(),
                 "{target}"
             );
         }
-        assert!(redirect_allowed(&public, &public, &url("https://cdn.example.net/a.png")).is_ok());
+        assert!(redirect_allowed(&public, &url("https://cdn.example.net/a.png"), false).is_ok());
+        assert!(redirect_allowed(&public, &url("https://[2606:4700::1]/a.png"), false).is_ok());
         let plain = url("http://example.com/a.png");
-        assert!(redirect_allowed(&plain, &plain, &url("https://example.com/a.png")).is_ok());
+        assert!(redirect_allowed(&plain, &url("https://example.com/a.png"), false).is_ok());
         let local = url("http://127.0.0.1:8080/a.png");
-        assert!(redirect_allowed(&local, &local, &url("http://localhost:8080/b.png")).is_ok());
+        assert!(redirect_allowed(&local, &url("http://localhost:8080/b.png"), true).is_ok());
+        assert!(redirect_allowed(&local, &url("http://localhost:8080/b.png"), false).is_err());
+    }
+
+    #[test]
+    fn public_client_refuses_local_addresses_before_connecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client: Arc<dyn HttpClient> = Arc::new(Client::new().unwrap());
+        futures_lite::future::block_on(async {
+            for url in [
+                format!("http://{address}/a.png"),
+                format!("http://localhost:{}/a.png", address.port()),
+            ] {
+                let error = client.get(&url, ().into(), true).await.err().expect(&url);
+                assert!(
+                    error.to_string().contains("local network"),
+                    "{url}: {error:#}"
+                );
+            }
+        });
+        assert!(
+            listener.accept().is_err(),
+            "no connection may reach the server"
+        );
+    }
+
+    #[test]
+    fn resolver_drops_local_addresses() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let resolve = |host: &str| {
+            use reqwest::dns::Resolve as _;
+            runtime.block_on(PublicResolver.resolve(host.parse().unwrap()))
+        };
+        // `localhost` resolves through the system resolver to loopback only.
+        let error = resolve("localhost").err().expect("loopback is refused");
+        assert!(error.to_string().contains("local network"), "{error}");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 # Mermaid layout and connector patch
 
-Upstream: mermaid-rs-renderer 0.3.1 (MIT), copied from the Cargo registry release. Runtime patches are recorded below and in PECAN-PATCH.diff; untouched runtime sources remain upstream code. Cargo.toml retains runtime dependencies and features, omitting development benchmarks and release-profile settings owned by the workspace.
+Upstream: mermaid-rs-renderer 0.3.1 (MIT), the Cargo registry release with all published files, including `Cargo.toml`. `PECAN-PATCH.diff` is the whole difference from that release; applying it with `patch -p1` reproduces this directory. Untouched sources remain upstream code.
+
+`rustfmt.toml` is the only added file. It turns formatting off for this crate, so `cargo fmt --all` leaves the published sources as they are; a newer rustfmt would otherwise reflow a few arrays and imports that the release was formatted with an older rustfmt.
 
 PECAN-PATCH.diff records the changes:
 

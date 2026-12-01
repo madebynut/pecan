@@ -1,18 +1,18 @@
 # 0.7.1 Tree-sitter 依赖许可证
 
-开启 GPUI Kit 的现成 Tree-sitter grammars。SQL grammar 自 tree-sitter-sequel 0.3.13 起不再把构建依赖限制在 cc 1.2.x，Cargo.lock 使用 cc 1.11.3。
+开启 GPUI Kit 的现成 Tree-sitter grammars。SQL grammar 自 tree-sitter-sequel 0.3.13 起不再把构建依赖限制在 cc 1.2.x，Cargo.lock 使用 cc 1.12.0。
 
 tree-sitter-diff 的上游已迁至 tree-sitter-grammars/tree-sitter-diff；记录实际来源。tree-sitter-graphql 的 Cargo 元数据未声明 license，官方 LICENSE 为 MIT，随分发保留全文。
 
-## cc 1.11.3
+## cc 1.12.0
 
 许可元数据：MIT OR Apache-2.0
 
-- cc-1.11.3-LICENSE-APACHE.txt
-  来源：crates.io release: cc 1.11.3/LICENSE-APACHE
+- cc-1.12.0-LICENSE-APACHE.txt
+  来源：crates.io release: cc 1.12.0/LICENSE-APACHE
   SHA-256：a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
-- cc-1.11.3-LICENSE-MIT.txt
-  来源：crates.io release: cc 1.11.3/LICENSE-MIT
+- cc-1.12.0-LICENSE-MIT.txt
+  来源：crates.io release: cc 1.12.0/LICENSE-MIT
   SHA-256：378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397
 
 ## tree-sitter-astro-next 0.1.1

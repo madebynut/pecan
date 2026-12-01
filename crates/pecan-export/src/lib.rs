@@ -148,7 +148,9 @@ async fn write_document_inner(
     // Keep the temporary Office image directory until every byte is committed.
     let _resources = snapshot.resources.as_ref();
     match format {
-        DocumentFormat::Markdown => document::markdown(&snapshot, path, client).await,
+        DocumentFormat::Markdown => document::markdown(&snapshot, path, client, false)
+            .await
+            .map(drop),
         DocumentFormat::Word => atomic_write_inner(path, &word::docx(&snapshot, client).await?),
         DocumentFormat::Html => {
             atomic_write_inner(path, document::html(&snapshot, client).await?.as_bytes())
@@ -184,6 +186,24 @@ pub async fn write_document(
     client: Arc<dyn HttpClient>,
 ) -> Result<(), ExportError> {
     write_document_inner(snapshot, format, path, client)
+        .await
+        .map_err(ExportError::new)
+}
+/// Save a Markdown source under a new name, copying the local images it can beside it.
+///
+/// Unlike [`write_document`] with [`DocumentFormat::Markdown`], no image fails the save:
+/// remote and `data:` images keep their links and are not downloaded, and a local image
+/// that cannot be copied (missing, unreadable or over budget) keeps its original link.
+/// Returns how many local image links were kept that way.
+/// # Errors
+/// Returns an error for invalid output or I/O; the target is untouched on failure.
+pub async fn save_markdown_as(
+    snapshot: Snapshot,
+    path: &Path,
+    client: Arc<dyn HttpClient>,
+) -> Result<usize, ExportError> {
+    let _resources = snapshot.resources.as_ref();
+    document::markdown(&snapshot, path, client, true)
         .await
         .map_err(ExportError::new)
 }
@@ -274,7 +294,7 @@ mod permission_tests {
             };
             let target = tempfile::tempdir().unwrap();
             let path = target.path().join("copy.md");
-            super::document::markdown(&snapshot, &path, super::network::client())
+            super::document::markdown(&snapshot, &path, super::network::client(), false)
                 .await
                 .unwrap();
             let reference = target.path().join("reference");

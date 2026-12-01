@@ -44,6 +44,9 @@ impl Preferences {
                 }
             }
         };
+        // Set when the settings file exists but could not be read at all (for example
+        // EACCES): it can be neither parsed nor backed up, so this session never writes it.
+        let mut read_only = false;
         let mut data = path
             .as_ref()
             .and_then(|path| match read_config_with_legacy(path) {
@@ -74,11 +77,20 @@ impl Preferences {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => {
-                    error = Some(format!("设置读取失败：{e}"));
+                    // A failed legacy read leaves no current file to protect; anything
+                    // else may be the user's own file, so keep it untouched.
+                    read_only = !matches!(path.try_exists(), Ok(false));
+                    tracing::warn!(error = %e, read_only, "unable to read settings");
+                    error = Some(if read_only {
+                        format!("设置读取失败：{e}；本次运行不会保存设置更改")
+                    } else {
+                        format!("设置读取失败：{e}")
+                    });
                     None
                 }
             })
             .unwrap_or_default();
+        let path = path.filter(|_| !read_only);
         let migrated = data.migrate_defaults();
         data.validate();
         let entity = cx.new(|cx: &mut Context<Self>| {
@@ -131,7 +143,11 @@ impl Preferences {
         update(data);
         data.validate();
         apply_theme(&self.data, cx);
-        self.error = None;
+        // Without a path the settings file could not be read, and its error explains
+        // why changes are not saved; keep it visible.
+        if self.path.is_some() {
+            self.error = None;
+        }
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(path) = self.path.clone() {
             let data = self.data.clone();
@@ -189,3 +205,42 @@ fn theme_mode(data: &PreferencesData, cx: &App) -> ThemeMode {
 pub(crate) use pecan_config::{
     PreferencesData, config_directory, read_config_with_legacy, save_preferences as save,
 };
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn a_settings_file_that_cannot_be_read_is_never_replaced(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("preferences.json");
+        std::fs::write(&path, "{\"font_size\": 22}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            // Running as root: permissions do not stop the read.
+            return;
+        }
+        let prefs = cx.update(|cx| {
+            gpui_kit::init(cx);
+            super::Preferences::install(Some(path.clone()), cx)
+        });
+        cx.update(|cx| {
+            prefs.update(cx, |prefs, cx| {
+                prefs.change(|data| data.font_size = 30., cx)
+            })
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        let error = cx.update(|cx| prefs.read(cx).error.clone());
+        assert!(error.is_some_and(|error| error.contains("不会保存")));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"font_size\": 22}"
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+}

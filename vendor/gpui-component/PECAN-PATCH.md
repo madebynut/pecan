@@ -1,8 +1,8 @@
 # Pecan component patches
 
-Based on gpui-component 0.10.0 (Apache-2.0).
+Based on gpui-component 0.12.0 (Apache-2.0), the registry release with its published manifest and license. `PECAN-PATCH.diff` is the whole difference from that release; applying it with `patch -p1` reproduces this directory.
 
-- Sidebar items and settings pages carry debug selectors for click regressions. Folding a settings page by its label is upstream behavior since 0.10.0.
+- Sidebar items and settings pages carry debug selectors (`sidebar-item-<label>`, `settings-content-<title>`) for the settings navigation regression in crates/pecan-app/src/settings.rs. Folding a settings page by its label is upstream behavior since 0.10.0.
 - Tree-sitter configuration supplies missing Swift, C#, GraphQL, Proto and CMake queries.
 - C++ inherits its C queries; TSX inherits TypeScript/JavaScript plus JSX queries. JSX tags/attributes are also added to JavaScript.
 - The SQL query is the tree-sitter-sequel 0.3.13 one with capture names this highlighter styles; numeric literals are disjoint from string captures.

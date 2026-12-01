@@ -152,6 +152,7 @@ fn save_trims_trailing_whitespace_and_keeps_the_caret_line(cx: &mut TestAppConte
     let (handle, reader) = open(cx, Some(path.clone()));
     let mut visual = VisualTestContext::from_window(handle, cx);
     visual.dispatch_action(crate::ToggleSource);
+    visual.update(|window, cx| replace(&reader, "alpha  \nbeta\t \ngamma \n", window, cx));
     visual.update(|window, cx| {
         let editor = reader.read(cx).tabs[reader.read(cx).active]
             .edit
@@ -166,9 +167,12 @@ fn save_trims_trailing_whitespace_and_keeps_the_caret_line(cx: &mut TestAppConte
     });
     super::super::tests::settle(&visual.cx);
     visual.update(|window, cx| window.draw(cx).clear(cx));
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha  \nbeta\n");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "alpha  \nbeta\ngamma\n"
+    );
     reader.read_with(&visual.cx, |state, cx| {
-        assert_eq!(text(&reader, cx), "alpha  \nbeta\n");
+        assert_eq!(text(&reader, cx), "alpha  \nbeta\ngamma\n");
         assert_eq!(
             state.tabs[state.active]
                 .edit
@@ -181,6 +185,36 @@ fn save_trims_trailing_whitespace_and_keeps_the_caret_line(cx: &mut TestAppConte
         );
     });
     assert!(visual.debug_bounds("source-saved").is_some());
+}
+
+#[gpui_kit::test]
+fn save_without_edits_leaves_the_file_untouched(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("unchanged.md");
+    let original = "alpha  \nbeta\t \n";
+    std::fs::write(&path, original).unwrap();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let (handle, reader) = open(cx, Some(path.clone()));
+    let mut visual = VisualTestContext::from_window(handle, cx);
+    for source in [false, true] {
+        if source {
+            visual.dispatch_action(crate::ToggleSource);
+        }
+        visual.update(|window, cx| {
+            reader.update(cx, |reader, cx| {
+                reader.save_active(SaveMode::Existing, window, cx);
+            });
+        });
+        super::super::tests::settle(&visual.cx);
+        reader.read_with(&visual.cx, |state, _| {
+            assert_eq!(state.status, "没有需要保存的修改");
+        });
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        modified
+    );
 }
 
 #[gpui_kit::test]
@@ -1140,6 +1174,29 @@ fn search_results_from_before_a_source_edit_are_recomputed(cx: &mut TestAppConte
             assert_eq!(&document.source()[found.source_range()], "needle");
         }
     });
+}
+#[gpui_kit::test]
+fn the_match_counter_shows_when_search_stopped_at_its_cap(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("many.md");
+    std::fs::write(&path, "needle ".repeat(5000)).unwrap();
+    let (handle, reader) = open(cx, Some(path));
+    for (query, expected) in [("needle", "1 / 4096+"), ("absent", "0 / 0")] {
+        cx.update_window(handle, |_, window, cx| {
+            reader.update(cx, |reader, cx| {
+                reader.search_focus(window, cx);
+                reader
+                    .search
+                    .update(cx, |input, cx| input.set_value(query, window, cx));
+                reader.start_search(cx);
+            })
+        })
+        .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        super::super::tests::settle(cx);
+        reader.read_with(cx, |reader, _| assert_eq!(reader.match_counter(), expected));
+    }
 }
 #[gpui_kit::test]
 fn watcher_reloads_clean_sessions_and_ignores_pecans_own_save(cx: &mut TestAppContext) {

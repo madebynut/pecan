@@ -281,12 +281,18 @@ impl Reader {
                 original,
                 fallback,
             } = prepared;
-            let identity = original.as_ref().map(|original| original.identity.clone());
-            let open = identity.as_ref().is_some_and(|identity| {
-                self.tabs
-                    .iter()
-                    .any(|tab| tab.identity.as_ref() == Some(identity))
-            });
+            // The fallback keeps the file's identity too (when the file changed after the
+            // draft began), so either one already open means the draft opens path-less.
+            let open = original
+                .as_ref()
+                .map(|original| &original.identity)
+                .into_iter()
+                .chain(fallback.identity.as_ref())
+                .any(|identity| {
+                    self.tabs
+                        .iter()
+                        .any(|tab| tab.identity.as_ref() == Some(identity))
+                });
             let bytes = draft.len().max(
                 original
                     .as_ref()
@@ -326,6 +332,7 @@ impl Reader {
                             }),
                             resources: Some(resources),
                             edit: None,
+                            guide: false,
                         },
                         true,
                     )
@@ -355,6 +362,7 @@ impl Reader {
                             }),
                             resources: None,
                             edit: None,
+                            guide: false,
                         },
                         false,
                     )
@@ -529,7 +537,18 @@ fn prepare(file: PathBuf, snapshot: Snapshot) -> anyhow::Result<Option<Prepared>
         .path
         .as_ref()
         .filter(|path| pecan_import::is_markdown(path))
-        .and_then(|path| fs::read(path).ok())
+        .and_then(|path| {
+            // Bounded like loading; a larger file never matches a draft or its saved hash.
+            use std::io::Read as _;
+            let mut bytes = Vec::new();
+            fs::File::open(path)
+                .and_then(|file| {
+                    file.take(MAX_DOCUMENT_BYTES as u64 + 1)
+                        .read_to_end(&mut bytes)
+                })
+                .ok()
+                .map(|_| bytes)
+        })
         .map(|bytes| blake3::hash(&bytes).to_hex().to_string());
     if current.as_deref() == Some(draft_hash.as_str()) {
         return Ok(None);
@@ -944,6 +963,43 @@ mod tests {
             "# Second draft\n"
         );
     }
+    #[gpui_kit::test]
+    fn a_draft_of_a_changed_file_that_is_already_open_reopens_without_its_identity(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("note.md");
+        fs::write(&path, "# Edited elsewhere\n").unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::menus::install(cx);
+        });
+        let (window, reader) = reader_window(cx, Some(path.clone()));
+        let file = directory.path().join("draft.json");
+        let prepared = prepare(file, snapshot(Some(path.clone()), "# Saved\n", "# Draft\n"))
+            .unwrap()
+            .unwrap();
+        assert!(prepared.original.is_none() && prepared.fallback.identity.is_some());
+        cx.update_window(window, |_, window, cx| {
+            reader.update(cx, |reader, cx| {
+                assert_eq!(reader.restore_drafts(vec![prepared], window, cx).len(), 1);
+            });
+        })
+        .unwrap();
+        settle(cx);
+        reader.read_with(cx, |reader, _| {
+            let identity = pecan_document::files::canonicalize(&path).unwrap();
+            let owners = reader
+                .tabs
+                .iter()
+                .filter(|tab| tab.identity.as_ref() == Some(&identity))
+                .count();
+            assert_eq!(owners, 1, "one tab per file identity");
+            let draft = &reader.tabs[reader.active];
+            assert!(draft.path.is_none() && draft.identity.is_none());
+        });
+    }
+
     #[test]
     fn drafts_reopen_in_place_only_when_the_file_is_unchanged() {
         let directory = tempfile::tempdir().unwrap();

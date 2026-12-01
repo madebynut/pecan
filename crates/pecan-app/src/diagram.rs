@@ -263,9 +263,16 @@ impl Render for DiagramCard {
             self.rasterize(exact, canvas_rgb(cx), cx);
         }
         let body: AnyElement = if self.show_source {
+            // Lay out every line like a fenced code card; the document scrolls.
+            let palette = crate::presentation::ReadingPalette::for_app(cx);
+            let line_height = (prefs.code_size as f32 * 1.65).round();
+            let height = crate::mermaid_source::lines(&self.source) as f32 * line_height
+                + crate::code::CODE_PADDING;
             div()
                 .debug_selector(|| "diagram-source-editor".into())
-                .h(px(280.))
+                .w_full()
+                .h(px(height))
+                .overflow_hidden()
                 .child(
                     Editor::new(
                         self.source_view
@@ -273,7 +280,17 @@ impl Render for DiagramCard {
                             .expect("source editor exists when source mode is open"),
                     )
                     .readonly(true)
-                    .h_full(),
+                    .appearance(false)
+                    .bordered(false)
+                    .w_full()
+                    .h_full()
+                    .rounded_none()
+                    .bg(palette.code)
+                    .refine_style(&crate::code::code_type(&prefs))
+                    .text_size(px(prefs.code_size as f32))
+                    .line_height(px(line_height))
+                    .pl(px(crate::code::CODE_TEXT_INSET))
+                    .pr(px(16.)),
                 )
                 .into_any_element()
         } else if let Some(exact) = exact {

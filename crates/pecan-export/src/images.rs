@@ -34,6 +34,8 @@ pub(super) struct Images {
     decoded_resources: HashSet<[u8; 32]>,
     svg_rasters: HashMap<[u8; 32], usvg::ImageKind>,
     svg_parse_bytes: usize,
+    /// When set, [`Images::copy`] keeps links it cannot or need not copy and counts failures.
+    kept: Option<usize>,
 }
 impl Images {
     pub(super) fn new(directory: &Path, client: Arc<dyn HttpClient>) -> Self {
@@ -50,13 +52,40 @@ impl Images {
             decoded_resources: HashSet::new(),
             svg_rasters: HashMap::new(),
             svg_parse_bytes: 0,
+            kept: None,
         }
+    }
+    /// Make [`Images::copy`] return remote and `data:` URIs unchanged without loading them,
+    /// and return a local image that cannot be copied unchanged instead of failing.
+    pub(super) fn keep_unavailable(&mut self) {
+        self.kept = Some(0);
+    }
+    /// Local images whose links were kept because they could not be copied.
+    pub(super) fn kept(&self) -> usize {
+        self.kept.unwrap_or(0)
     }
     pub(super) async fn embed(&mut self, uri: &str) -> Result<String> {
         self.resolve(uri, None).await
     }
+    /// Copy into `assets` and return the new link. After [`Images::keep_unavailable`], a link
+    /// that is not copied is returned exactly as given.
     pub(super) async fn copy(&mut self, uri: &str, assets: &Path) -> Result<String> {
-        self.resolve(uri, Some(assets)).await
+        let Some(kept) = self.kept else {
+            return self.resolve(uri, Some(assets)).await;
+        };
+        if ["http://", "https://", "data:"].iter().any(|scheme| {
+            uri.get(..scheme.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+        }) {
+            return Ok(uri.to_owned());
+        }
+        match self.resolve(uri, Some(assets)).await {
+            Ok(copied) => Ok(copied),
+            Err(_) => {
+                self.kept = Some(kept + 1);
+                Ok(uri.to_owned())
+            }
+        }
     }
     /// Raw bytes and file extension, under the same count and size budget as embedding.
     /// Callers deduplicate by URI.
@@ -493,14 +522,52 @@ fn image_type(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
         Some(("image/webp", "webp"))
     } else if bytes.starts_with(b"BM") {
         Some(("image/bmp", "bmp"))
-    } else if std::str::from_utf8(bytes)
-        .ok()
-        .is_some_and(|s| s.contains("<svg"))
-    {
+    } else if std::str::from_utf8(bytes).ok().is_some_and(svg_root) {
         Some(("image/svg+xml", "svg"))
     } else {
         None
     }
+}
+
+/// Whether the document element is `<svg>`, after an optional BOM, XML declaration,
+/// processing instructions, comments and a doctype.
+///
+/// Searching for `<svg` anywhere would let a document export any local text file that
+/// happens to mention it.
+fn svg_root(text: &str) -> bool {
+    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
+    loop {
+        rest = rest.trim_start();
+        let skipped = if rest.starts_with("<?") {
+            rest.find("?>").map(|end| end + 2)
+        } else if rest.starts_with("<!--") {
+            rest.find("-->").map(|end| end + 3)
+        } else if rest.starts_with("<!DOCTYPE") || rest.starts_with("<!doctype") {
+            // An internal subset in brackets may itself contain `>`.
+            let close = rest
+                .find('[')
+                .filter(|&open| rest.find('>').is_none_or(|end| open < end));
+            match close {
+                Some(open) => rest[open..].find("]").and_then(|end| {
+                    rest[open + end..]
+                        .find('>')
+                        .map(|close| open + end + close + 1)
+                }),
+                None => rest.find('>').map(|end| end + 1),
+            }
+        } else {
+            break;
+        };
+        match skipped {
+            Some(end) => rest = &rest[end..],
+            None => return false,
+        }
+    }
+    rest.strip_prefix("<svg").is_some_and(|tail| {
+        tail.chars()
+            .next()
+            .is_some_and(|next| next.is_ascii_whitespace() || matches!(next, '>' | '/'))
+    })
 }
 
 #[cfg(test)]
@@ -536,6 +603,31 @@ mod tests {
             image_path(directory, "images/hello%20world.png").unwrap(),
             directory.join(r"images\hello world.png")
         );
+    }
+
+    #[test]
+    fn only_documents_with_an_svg_root_are_svg_images() {
+        for svg in [
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            "\u{feff}<?xml version=\"1.0\"?>\n<!-- logo -->\n<svg>",
+            "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"x.dtd\">\n<svg\n width=\"1\">",
+            "<!DOCTYPE svg [<!ENTITY a \"b>c\">]>\n<svg>",
+        ] {
+            assert_eq!(
+                image_type(svg.as_bytes()).map(|kind| kind.1),
+                Some("svg"),
+                "{svg}"
+            );
+        }
+        for text in [
+            "API_KEY=hunter2\n<svg></svg>",
+            "# Notes\n\n<svg>",
+            "<html><svg></svg></html>",
+            "<svgfoo>",
+            "<!-- unterminated <svg>",
+        ] {
+            assert!(image_type(text.as_bytes()).is_none(), "{text}");
+        }
     }
 
     #[test]

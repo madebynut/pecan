@@ -222,11 +222,16 @@ impl Builder {
                     }
                     let source = source.strip_suffix('\n').unwrap_or(&source);
                     self.close();
-                    if language.eq_ignore_ascii_case("mermaid") {
+                    let diagram = if language.eq_ignore_ascii_case("mermaid") {
                         let _permit = snapshot.diagrams.slots.acquire().await;
-                        let diagram = renderer
+                        // A rejected diagram is exported as its source code block.
+                        renderer
                             .render_with_fonts(source, Appearance::Light, &prefs.diagram_fonts())
-                            .context("导出 Mermaid")?;
+                            .ok()
+                    } else {
+                        None
+                    };
+                    if let Some(diagram) = diagram {
                         let (width, height) = diagram.dimensions();
                         self.block(Block::Figure {
                             object: Object::Vector(Vector::Diagram(diagram)),
@@ -257,27 +262,27 @@ impl Builder {
                 Event::InlineMath(ref source) | Event::DisplayMath(ref source) => {
                     let display = matches!(event, Event::DisplayMath(_));
                     let _permit = snapshot.math.slots.acquire().await;
-                    let formula = snapshot
-                        .math
-                        .renderer
-                        .render(
-                            source,
-                            Presentation {
-                                font: if prefs.math_font == "modern" {
-                                    MathFont::LatinModern
-                                } else {
-                                    MathFont::StixTwo
-                                },
-                                style: if display {
-                                    MathStyle::Display
-                                } else {
-                                    MathStyle::Inline
-                                },
-                                font_size: prefs.math_size.round() as u8,
-                                color: 0x242424,
+                    let Ok(formula) = snapshot.math.renderer.render(
+                        source,
+                        Presentation {
+                            font: if prefs.math_font == "modern" {
+                                MathFont::LatinModern
+                            } else {
+                                MathFont::StixTwo
                             },
-                        )
-                        .context("导出 LaTeX")?;
+                            style: if display {
+                                MathStyle::Display
+                            } else {
+                                MathStyle::Inline
+                            },
+                            font_size: prefs.math_size.round() as u8,
+                            color: 0x242424,
+                        },
+                    ) else {
+                        // A rejected formula keeps its LaTeX source as inline code.
+                        self.code_span(&super::document::math_source(source, display));
+                        continue;
+                    };
                     let tree = usvg::Tree::from_str(formula.svg(), &usvg::Options::default())
                         .context("解析公式 SVG")?;
                     let (width, height) = formula.dimensions();

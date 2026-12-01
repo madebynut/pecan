@@ -128,6 +128,26 @@ pub(crate) fn reading_style(
     natural_reading_style(prefs, palette, cx).with_paragraph_justification()
 }
 
+/// Heading size relative to the body text.
+pub(crate) fn heading_scale(level: u8) -> f32 {
+    match level {
+        1 => 2.,
+        2 => 1.75,
+        3 => 1.5,
+        4 => 1.3125,
+        5 => 1.1875,
+        _ => 1.0625,
+    }
+}
+
+/// Space below a heading, relative to its size (HTML/PDF `0.65em`).
+pub(crate) const HEADING_BOTTOM: f32 = 0.65;
+/// Space above a section heading, relative to its size (HTML/PDF `1.6em`;
+/// the PDF keeps H1 at `0.9em`).
+pub(crate) fn heading_top(level: u8) -> f32 {
+    if level == 1 { 0.9 } else { 1.6 }
+}
+
 fn natural_reading_style(
     prefs: &PreferencesData,
     palette: ReadingPalette,
@@ -147,18 +167,12 @@ fn natural_reading_style(
         .with_code_background(palette.code)
         .with_dark(cx.theme().is_dark())
         .with_paragraph_gap(rems(0.85))
+        // Like the HTML and PDF exports: 0.65 em below a heading.
+        .with_heading_bottom_gap(HEADING_BOTTOM)
         .with_heading(move |level| {
-            let scale = match level {
-                1 => 2.,
-                2 => 1.75,
-                3 => 1.5,
-                4 => 1.3125,
-                5 => 1.1875,
-                _ => 1.0625,
-            };
             // TextView owns spacing between blocks, including consecutive headings.
             StyleRefinement::default()
-                .text_size(size * scale)
+                .text_size(size * heading_scale(level))
                 .line_height(relative(1.35))
                 .font_weight(if level == 1 {
                     FontWeight::BOLD
@@ -559,7 +573,8 @@ mod tests {
                     let gap = (pair[1].bounds.top().0 - pair[0].bounds.bottom().0)
                         / window.scale_factor();
                     assert!(
-                        (0. ..=body as f32 * 1.25).contains(&gap),
+                        // 0.65 em below plus 0.25 em above, well under a 1.6 em section gap.
+                        (0. ..=body as f32 * 1.8).contains(&gap),
                         "body {body}: adjacent heading lines must stay together, gap {gap}"
                     );
                 }

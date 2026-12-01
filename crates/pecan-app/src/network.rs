@@ -6,6 +6,11 @@ pub(crate) fn client() -> Arc<dyn HttpClient> {
         pecan_network::Client::new().expect("network executor and bundled TLS must be available"),
     )
 }
+/// A client that may reach loopback test servers; never for document content.
+#[cfg(test)]
+pub(crate) fn local_client() -> Arc<dyn HttpClient> {
+    Arc::new(pecan_network::Client::with_local_network().unwrap())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

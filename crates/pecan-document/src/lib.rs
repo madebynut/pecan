@@ -6,7 +6,7 @@ mod search;
 
 pub use document::{
     AlertKind, Block, Document, Heading, MAX_DOCUMENT_BYTES, ParseDocumentError, alert_marker,
-    expand_alerts, expand_callouts,
+    expand_alerts, expand_callouts, expand_front_matter, front_matter,
 };
 pub use search::{SearchMatch, SearchQuery};
 

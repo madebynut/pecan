@@ -181,14 +181,6 @@ struct AboveEditorText {
     child: AnyElement,
 }
 
-impl IntoElement for AboveEditorText {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for AboveEditorText {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -227,12 +219,12 @@ impl Element for AboveEditorText {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         _prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.paint_layer(bounds, |window| self.child.paint(window, cx));
+        window.paint_layer(|window| self.child.paint(window, cx));
     }
 }

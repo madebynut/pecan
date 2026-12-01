@@ -46,20 +46,28 @@ impl SearchQuery {
     }
     /// Search up to 4096 occurrences without copying or lowercasing the document.
     pub fn find(&self, document: &Document) -> Vec<SearchMatch> {
-        self.pattern
-            .find_iter(document.source())
+        self.find_capped(document).0
+    }
+    /// Like [`Self::find`], also saying whether more results exist beyond the cap.
+    pub fn find_capped(&self, document: &Document) -> (Vec<SearchMatch>, bool) {
+        let accept = |found: regex::Match<'_>| {
+            let block = document.block_at(found.start())?;
+            let range = found.range();
+            // Fence lines are not drawn, so a query for `:::` must not land on them.
+            if let Block::Callout { body, .. } = &document.blocks()[block]
+                && (range.start < body.start || range.end > body.end)
+            {
+                return None;
+            }
+            Some(SearchMatch { range, block })
+        };
+        let mut found = self.pattern.find_iter(document.source());
+        let matches = found
+            .by_ref()
             .take(MAX_MATCHES)
-            .filter_map(|found| {
-                let block = document.block_at(found.start())?;
-                let range = found.range();
-                // Fence lines are not drawn, so a query for `:::` must not land on them.
-                if let Block::Callout { body, .. } = &document.blocks()[block]
-                    && (range.start < body.start || range.end > body.end)
-                {
-                    return None;
-                }
-                Some(SearchMatch { range, block })
-            })
-            .collect()
+            .filter_map(accept)
+            .collect();
+        let truncated = found.any(|found| accept(found).is_some());
+        (matches, truncated)
     }
 }

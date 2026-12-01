@@ -13,6 +13,8 @@ struct Saved {
     identity: PathBuf,
     document: Arc<Document>,
     resources: Option<Arc<pecan_import::Resources>>,
+    /// Local image links Save As kept because the images could not be copied.
+    kept: usize,
 }
 
 impl Reader {
@@ -22,6 +24,21 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Saving a Markdown file rewrites it in place, so plain Save does nothing until the
+        // source was edited. Save As, and Save of a converted document or a guide (which
+        // always asks for a new Markdown file), still write an unedited document.
+        if matches!(mode, SaveMode::Existing)
+            && self.tabs.get(self.active).is_some_and(|tab| {
+                tab.path
+                    .as_ref()
+                    .is_some_and(|path| pecan_import::is_markdown(path))
+                    && !tab.edit.as_ref().is_some_and(|edit| edit.dirty)
+            })
+        {
+            self.status = "没有需要保存的修改".into();
+            cx.notify();
+            return;
+        }
         let Some(id) = self.ensure_editor(window, cx) else {
             return;
         };
@@ -79,6 +96,8 @@ impl Reader {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.view.entity_id() == id) else {
             return;
         };
+        // Converted documents export their extracted images; a Markdown source keeps links.
+        let markdown_source = tab.has_markdown_source();
         let Some(edit) = tab.edit.as_mut() else {
             return;
         };
@@ -157,19 +176,25 @@ impl Reader {
                     let document = Arc::new(Document::parse(source.to_string())?);
                     if save_as {
                         snapshot.document = document;
-                        pecan_export::write_document(
-                            snapshot,
-                            pecan_export::DocumentFormat::Markdown,
-                            &path,
-                            client,
-                        )
-                        .await?;
+                        let kept = if markdown_source {
+                            pecan_export::save_markdown_as(snapshot, &path, client).await?
+                        } else {
+                            pecan_export::write_document(
+                                snapshot,
+                                pecan_export::DocumentFormat::Markdown,
+                                &path,
+                                client,
+                            )
+                            .await?;
+                            0
+                        };
                         let loaded = pecan_import::load(&path)?;
                         Ok(Some(Saved {
                             identity: pecan_document::files::canonicalize(&path)?,
                             path,
                             document: Arc::new(loaded.document),
                             resources: Some(Arc::new(loaded.resources)),
+                            kept,
                         }))
                     } else {
                         let identity =
@@ -179,6 +204,7 @@ impl Reader {
                             identity,
                             document,
                             resources: None,
+                            kept: 0,
                         }))
                     }
                 })
@@ -206,6 +232,7 @@ impl Reader {
                         identity,
                         document,
                         resources,
+                        kept,
                     })) => {
                         // The editor is read-only during save, with a revision guard for queued edits.
                         if revision == edit.revision {
@@ -247,7 +274,14 @@ impl Reader {
                         if index != reader.active || edit.show_source {
                             tab.view.update(cx, |view, cx| view.suspend(cx));
                         }
-                        reader.status = format!("已保存 · {}", path.display());
+                        reader.status = if kept > 0 {
+                            format!(
+                                "已保存 · {} · {kept} 张图片无法复制，保留原链接",
+                                path.display()
+                            )
+                        } else {
+                            format!("已保存 · {}", path.display())
+                        };
                         if index == reader.active {
                             reader.watch(&path);
                         }
@@ -270,9 +304,30 @@ impl Reader {
 ///
 /// Whitespace the caret is still inside is kept, so saving does not eat the end of the line
 /// being edited. A line of text ending in two or more spaces is a Markdown hard line break,
-/// so its trailing whitespace is kept as written. `caret` is a UTF-8 byte offset. Returns the cleaned text and the deleted
-/// byte ranges in the original.
+/// so its trailing whitespace is kept as written. Lines of fenced code blocks, fences
+/// included, are kept as written too; CommonMark decides where a block starts and ends,
+/// inside lists and quotes as well. `caret` is a UTF-8 byte offset. Returns the cleaned
+/// text and the deleted byte ranges in the original.
 fn trim_trailing_whitespace(text: &str, caret: usize) -> Option<Trimmed> {
+    use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
+    let fenced: Vec<std::ops::Range<usize>> = Parser::new_ext(
+        text,
+        Options::ENABLE_TABLES
+            | Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_MATH,
+    )
+    .into_offset_iter()
+    .filter_map(|(event, range)| {
+        matches!(
+            event,
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_)))
+        )
+        .then_some(range)
+    })
+    .collect();
+    let mut fences = fenced.iter().peekable();
     let mut cleaned = String::with_capacity(text.len());
     let mut deletions = Vec::new();
     let bytes = text.as_bytes();
@@ -287,6 +342,18 @@ fn trim_trailing_whitespace(text: &str, caret: usize) -> Option<Trimmed> {
             body_end -= 1;
         }
         let body = &text[line_start..body_end];
+        while fences.next_if(|range| range.end <= line_start).is_some() {}
+        if fences
+            .peek()
+            .is_some_and(|range| range.start < body_end.max(line_start + 1))
+        {
+            cleaned.push_str(&text[line_start..index]);
+            if index < bytes.len() {
+                cleaned.push('\n');
+                index += 1;
+            }
+            continue;
+        }
         let trimmed = body.trim_end_matches([' ', '\t']);
         // Two or more trailing spaces after text are a Markdown hard line break.
         let content_len = if !trimmed.is_empty() && body.ends_with("  ") {
@@ -386,5 +453,14 @@ mod tests {
         assert!(trim_trailing_whitespace("first  \nsecond   \r\nthird\t  \nlast", 0).is_none());
         let trimmed = trim_trailing_whitespace("first  \n   \nsecond \n", 0).unwrap();
         assert_eq!(trimmed.cleaned, "first  \n\nsecond\n");
+    }
+
+    #[test]
+    fn fenced_code_lines_survive_the_save_trim() {
+        let fenced = "```\ncode  \t\nx \n``` \n~~~~ \ny \n```\nz \n~~~~\n  ```js\nw \n  ```\n> ````\n> q \n> ````\n- ```\n  r \n  ```\n";
+        let source = format!("a \n{fenced}b \r\n```\nopen \n");
+        let trimmed = trim_trailing_whitespace(&source, 0).unwrap();
+        assert_eq!(trimmed.cleaned, format!("a\n{fenced}b\r\n```\nopen \n"));
+        assert_eq!(trimmed.deletions.len(), 2);
     }
 }

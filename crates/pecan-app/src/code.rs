@@ -29,9 +29,14 @@ use std::{
 };
 
 /// Native editor padding, shared by short and scrollable fences.
-const CODE_PADDING: f32 = 16.;
+pub(crate) const CODE_PADDING: f32 = 16.;
+/// Outer left inset before the editor's own 6px padding and 24px fold gutter
+/// (the gutter is only 6px when the block has nothing to fold).
+const CODE_LEFT_INSET: f32 = 4.;
+/// Left inset that starts gutterless code (6px padding + 6px margin) at the same column.
+pub(crate) const CODE_TEXT_INSET: f32 = CODE_LEFT_INSET + 18.;
 
-fn code_type(prefs: &crate::preferences::PreferencesData) -> gpui_kit::StyleRefinement {
+pub(crate) fn code_type(prefs: &crate::preferences::PreferencesData) -> gpui_kit::StyleRefinement {
     let mut style = gpui_kit::StyleRefinement::default();
     style.text.font_family = Some(crate::fonts::family(&prefs.code_font).to_owned().into());
     style.text.font_fallbacks = Some(crate::fonts::text_fallbacks(&prefs.chinese_font));
@@ -182,6 +187,8 @@ impl CodeCard {
             .map(|formats| {
                 cx.observe_in(formats, window, |card, state, window, cx| {
                     card._format_subscription = None;
+                    // The code is painted once the initial format is no longer awaited.
+                    cx.notify();
                     if card.format_revision.load(Ordering::Relaxed) == 0
                         && state.read(cx).ready()
                         && let Some(formatted) =
@@ -572,20 +579,31 @@ impl Render for CodeCard {
                         .w_full()
                         .h(px(height))
                         .overflow_hidden()
-                        .child(
-                            Editor::new(&self.editor)
-                                .readonly(true)
-                                .appearance(false)
-                                .bordered(false)
-                                .w_full()
-                                .h_full()
-                                .rounded_none()
-                                .bg(palette.code)
-                                .refine_style(&code_type(&prefs))
-                                .text_size(px(prefs.code_size as f32))
-                                .line_height(px(line_height))
-                                .px(px(16.)),
-                        ),
+                        // The fold gutter appears only once the text has something to
+                        // fold, and the initial format can change that (one-line JSON
+                        // becomes foldable). Paint the code only after the format
+                        // resolves, so it never shifts sideways after first paint.
+                        .when(!self.awaiting_initial_format(), |this| {
+                            this.child(
+                                Editor::new(&self.editor)
+                                    .readonly(true)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .w_full()
+                                    .h_full()
+                                    .rounded_none()
+                                    .bg(palette.code)
+                                    .refine_style(&code_type(&prefs))
+                                    .text_size(px(prefs.code_size as f32))
+                                    .line_height(px(line_height))
+                                    // The fold gutter sits in the left margin, like VS Code:
+                                    // chevrons line up under the language logo and code
+                                    // starts under the language name. Blocks with nothing
+                                    // to fold get no gutter, so their code starts at 16px.
+                                    .pl(px(CODE_LEFT_INSET))
+                                    .pr(px(16.)),
+                            )
+                        }),
                 )
             })
     }
@@ -1302,6 +1320,70 @@ mod tests {
             visual.debug_bounds("code-viewport").unwrap().size.height,
             viewport.size.height
         );
+    }
+
+    #[gpui_kit::test]
+    fn code_is_painted_only_after_the_initial_format_so_the_gutter_never_shifts(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        for (language, body, awaited) in [
+            ("json", "{\"a\": {\"b\": 1}}\n", true),
+            ("text", "plain\n", false),
+        ] {
+            let (document, code) = code_document(body);
+            let (root, visual) = cx.add_window_view(|window, cx| Fixture {
+                card: cx.new(|cx| {
+                    CodeCard::new(document.clone(), code.clone(), "text".into(), window, cx)
+                }),
+                width: 600.,
+                top: 0.,
+                vertical_wheels: 0,
+            });
+            // Opening a window settles every task, so start the batch afterwards. The
+            // reading view owns the batch in the app; the card only observes it.
+            let batch = visual.update(|window, cx| {
+                let formats = cx.new(|cx| CodeFormats::new(document.clone(), "auto".into(), cx));
+                let card = cx.new(|cx| {
+                    CodeCard::with_formats(
+                        document,
+                        code,
+                        language.into(),
+                        formats.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                root.update(cx, |root, _| root.card = card);
+                formats
+            });
+            // First paint, before the background format batch has run.
+            visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            visual.update(|_, cx| {
+                let card = root.read(cx).card.read(cx);
+                assert_eq!(card.awaiting_initial_format(), awaited, "{language}");
+                assert_eq!(
+                    card.editor.read(cx).text_bounds().is_none(),
+                    awaited,
+                    "{language}: unformatted code is not painted while a format is pending"
+                );
+            });
+            visual.run_until_parked();
+            draw_card(visual);
+            visual.update(|_, cx| {
+                let card = root.read(cx).card.read(cx);
+                assert!(!card.awaiting_initial_format());
+                let editor = card.editor.read(cx);
+                assert!(editor.text_bounds().is_some(), "{language}");
+                if awaited {
+                    assert!(editor.text().to_string().contains('\n'), "formatted first");
+                }
+            });
+            drop(batch);
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! Measurements happen during export, never during desktop scrolling.
 use krilla::text::{Font, GlyphId, KrillaGlyph};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     ops::Range,
     sync::Arc,
@@ -131,7 +132,19 @@ pub(crate) struct Fonts {
     chains: HashMap<(Role, bool, bool), Vec<usize>>,
     choices: HashMap<(Role, bool, bool, char), usize>,
     families: HashMap<Role, Vec<String>>,
+    /// Shaped glyphs by face and text. Building a shaping face parses its GSUB and
+    /// GPOS tables, and line breaking shapes every piece (each CJK character)
+    /// separately, so a long document spends most of its layout re-parsing fonts.
+    /// shortcut: cleared at [`SHAPED_ENTRIES`]; cache the parsed face instead if
+    /// documents with mostly unique pieces become a bottleneck.
+    shaped: RefCell<HashMap<ShapeKey, Vec<Glyph>>>,
 }
+
+/// Face index and shaped text.
+type ShapeKey = (usize, Box<str>);
+
+/// Bound on [`Fonts::shaped`]; a few MiB for the short pieces line breaking shapes.
+const SHAPED_ENTRIES: usize = 1 << 16;
 
 impl Fonts {
     pub(crate) fn new(english: &str, chinese: &str, code: &str) -> Self {
@@ -163,6 +176,7 @@ impl Fonts {
                 (Role::Body, unique(body)),
                 (Role::Code, unique(code_families)),
             ]),
+            shaped: RefCell::default(),
         }
     }
 
@@ -313,6 +327,21 @@ impl Fonts {
     }
 
     pub(crate) fn shape(&self, face: usize, text: &str, size: f32) -> Vec<Glyph> {
+        // Shaping depends only on the face and the text; `size` scales afterwards.
+        let key = (face, Box::<str>::from(text));
+        if let Some(glyphs) = self.shaped.borrow().get(&key) {
+            return glyphs.clone();
+        }
+        let glyphs = self.shape_uncached(face, text, size);
+        let mut shaped = self.shaped.borrow_mut();
+        if shaped.len() >= SHAPED_ENTRIES {
+            shaped.clear();
+        }
+        shaped.insert(key, glyphs.clone());
+        glyphs
+    }
+
+    fn shape_uncached(&self, face: usize, text: &str, size: f32) -> Vec<Glyph> {
         let face = &self.faces[face];
         let Some(shaper) = rustybuzz::Face::from_slice((*face.data).as_ref(), face.index) else {
             return Vec::new();
@@ -404,5 +433,29 @@ impl Run {
                 )
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_shaping_matches_fresh_shaping() {
+        let mut fonts = Fonts::new(
+            pecan_mermaid::SYSTEM_UI_FONT,
+            pecan_mermaid::SYSTEM_UI_FONT,
+            pecan_mermaid::SYSTEM_MONO_FONT,
+        );
+        let style = Style::new(Role::Body, 11., [0; 3]);
+        let Some(face) = fonts.choose(&style, 'f') else {
+            return;
+        };
+        for text in ["office", "中文", "office"] {
+            let fresh = format!("{:?}", fonts.shape_uncached(face, text, 11.));
+            assert_eq!(format!("{:?}", fonts.shape(face, text, 11.)), fresh);
+            assert_eq!(format!("{:?}", fonts.shape(face, text, 9.)), fresh);
+        }
+        assert_eq!(fonts.shaped.borrow().len(), 2);
     }
 }

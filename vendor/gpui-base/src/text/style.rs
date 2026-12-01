@@ -15,10 +15,14 @@ pub struct TextViewStyle {
     foreground: Hsla,
     muted_foreground: Hsla,
     link: Hsla,
+    /// The color of the link under the pointer, or [`Self::link`] when `None`.
+    link_hover: Option<Hsla>,
     selection: Hsla,
     code_background: Hsla,
     border: Hsla,
     paragraph_gap: Rems,
+    /// Space below a heading followed by another block, relative to its size.
+    heading_bottom_gap: f32,
     paragraph_justification: bool,
     heading: Arc<dyn Fn(u8) -> StyleRefinement + Send + Sync + 'static>,
     code_block: StyleRefinement,
@@ -45,10 +49,12 @@ pub struct TextViewStyle {
 impl PartialEq for TextViewStyle {
     fn eq(&self, other: &Self) -> bool {
         self.paragraph_gap == other.paragraph_gap
+            && self.heading_bottom_gap == other.heading_bottom_gap
             && self.paragraph_justification == other.paragraph_justification
             && self.foreground == other.foreground
             && self.muted_foreground == other.muted_foreground
             && self.link == other.link
+            && self.link_hover == other.link_hover
             && self.selection == other.selection
             && self.code_background == other.code_background
             && self.border == other.border
@@ -93,10 +99,12 @@ impl TextViewStyle {
             foreground: colors.foreground,
             muted_foreground: colors.muted_foreground,
             link: colors.primary,
+            link_hover: None,
             selection: colors.selection,
             code_background: colors.accent,
             border: colors.border,
             paragraph_gap: rems(0.75),
+            heading_bottom_gap: 0.35,
             paragraph_justification: false,
             heading: Arc::new(|_| StyleRefinement::default()),
             code_block: StyleRefinement::default(),
@@ -131,6 +139,13 @@ impl TextViewStyle {
     /// Sets the link text color.
     pub fn with_link(mut self, color: Hsla) -> Self {
         self.link = color;
+        self
+    }
+
+    /// Sets the color of the link under the pointer. Unset, a hovered link
+    /// keeps the [link color](Self::with_link) and only the cursor changes.
+    pub fn with_link_hover(mut self, color: Hsla) -> Self {
+        self.link_hover = Some(color);
         self
     }
 
@@ -169,6 +184,18 @@ impl TextViewStyle {
     pub fn with_paragraph_gap(mut self, gap: Rems) -> Self {
         self.paragraph_gap = gap;
         self
+    }
+
+    /// Sets the space below a heading that is followed by another block,
+    /// relative to the heading's size. Defaults to 0.35.
+    pub fn with_heading_bottom_gap(mut self, gap: f32) -> Self {
+        self.heading_bottom_gap = gap;
+        self
+    }
+
+    /// The space below a heading followed by another block, relative to its size.
+    pub fn heading_bottom_gap(&self) -> f32 {
+        self.heading_bottom_gap
     }
 
     /// Sets the style refinement for headings, selected by heading level (1-6).
@@ -298,9 +325,20 @@ impl TextViewStyle {
         self.muted_foreground
     }
 
+    fn without_link_hover(mut self) -> Self {
+        self.link_hover = None;
+        self
+    }
+
     /// The link text color.
     pub fn link(&self) -> Hsla {
         self.link
+    }
+
+    /// The color of the link under the pointer: the hover color when one is
+    /// set, the link color otherwise.
+    pub fn link_hover(&self) -> Hsla {
+        self.link_hover.unwrap_or(self.link)
     }
 
     /// The background painted behind selected text.
@@ -415,6 +453,7 @@ impl TextViewStyle {
         let mut style = style
             .with_muted_foreground(color.opacity(0.7))
             .with_link(color)
+            .without_link_hover()
             .with_selection(color.opacity(0.25))
             .with_code_background(code_background)
             .with_border(color.opacity(0.2))
@@ -474,6 +513,22 @@ mod tests {
     use gpui::{Styled as _, px};
 
     use super::*;
+
+    #[test]
+    fn a_hovered_link_keeps_the_link_color_until_given_its_own() {
+        let style = TextViewStyle::default().with_link(gpui::blue());
+        assert_eq!(style.link_hover(), gpui::blue());
+
+        let style = style.with_link_hover(gpui::red());
+        assert_eq!(style.link_hover(), gpui::red());
+        assert!(style != TextViewStyle::default().with_link(gpui::blue()));
+
+        // On an inverted surface links take the surface text color, and a
+        // hovered link stays with it.
+        let colors = ColorTokens::light();
+        let inverted = style.on_text_color(colors.primary_foreground);
+        assert_eq!(inverted.link_hover(), inverted.link());
+    }
 
     #[test]
     fn selection_layout_fingerprint_covers_callback_table_and_theme_fields() {

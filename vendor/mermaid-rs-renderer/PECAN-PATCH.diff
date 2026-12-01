@@ -1,3 +1,9 @@
+--- /dev/null
++++ b/rustfmt.toml
+@@ -0,0 +1,3 @@
++# Keeps `cargo fmt --all` from reformatting the published sources, which an older
++# rustfmt laid out differently.
++disable_all_formatting = true
 --- a/src/edge_geometry.rs
 +++ b/src/edge_geometry.rs
 @@ -5,15 +5,10 @@
@@ -20,57 +26,6 @@
  }
  
  /// Apply start/end marker insets to an already routed path.
---- a/src/layout/flowchart/aspect_fold.rs
-+++ b/src/layout/flowchart/aspect_fold.rs
-@@ -123,15 +123,20 @@
-         crossings: straight_line_crossings(layout_edges, nodes),
-     };
- 
--    let mut best: Option<(FoldScore, usize, BTreeMap<String, NodeLayout>, HashMap<String, usize>)> =
--        None;
-+    let mut best: Option<(
-+        FoldScore,
-+        usize,
-+        BTreeMap<String, NodeLayout>,
-+        HashMap<String, usize>,
-+    )> = None;
-     for band_count in candidate_band_counts(natural_ratio, goal, ranks.len()) {
-         let ranges = plan_band_ranges(&extents, band_count, &allowed_boundaries);
-         if ranges.len() != band_count {
-             continue;
-         }
-         let mut candidate_nodes = nodes.clone();
--        let node_bands = apply_fold_to_nodes(&ranges, &extents, &ranks, &mut candidate_nodes, gutter);
-+        let node_bands =
-+            apply_fold_to_nodes(&ranges, &extents, &ranks, &mut candidate_nodes, gutter);
-         let Some(aspect_error) = layout_aspect_error(&candidate_nodes, goal) else {
-             continue;
-         };
-@@ -325,11 +330,7 @@
-         if min_rank == usize::MAX {
-             continue;
-         }
--        for flag in allowed
--            .iter_mut()
--            .take(max_rank + 1)
--            .skip(min_rank + 1)
--        {
-+        for flag in allowed.iter_mut().take(max_rank + 1).skip(min_rank + 1) {
-             *flag = false;
-         }
-     }
-@@ -727,10 +728,7 @@
-             .rev()
-             .find(|id| outcome.node_bands[**id] == 0)
-             .unwrap();
--        let first_of_band1 = ids
--            .iter()
--            .find(|id| outcome.node_bands[**id] == 1)
--            .unwrap();
-+        let first_of_band1 = ids.iter().find(|id| outcome.node_bands[**id] == 1).unwrap();
-         let cx = |map: &BTreeMap<String, NodeLayout>, id: &str| {
-             let n = &map[id];
-             n.x + n.width / 2.0
 --- /dev/null
 +++ b/src/layout/flowchart/connectors.rs
 @@ -0,0 +1,107 @@
@@ -190,18 +145,6 @@
  pub(super) mod edge_pipeline;
  pub(super) mod finalize;
  pub(super) mod manual_layout;
---- a/src/layout/flowchart/post_route.rs
-+++ b/src/layout/flowchart/post_route.rs
-@@ -3,8 +3,8 @@
- use crate::config::LayoutConfig;
- use crate::ir::{DiagramKind, Graph};
- 
-+use super::super::types::SubgraphLayout;
- use super::super::{EdgeLayout, NodeLayout, TextBlock, resolve_edge_style};
--use super::super::types::SubgraphLayout;
- use super::path_cleanup::{
-     deoverlap_flowchart_paths, detour_flowchart_paths_around_foreign_subgraphs,
-     detour_flowchart_paths_around_non_endpoint_nodes, reduce_orthogonal_path_crossings,
 --- a/src/layout/mod.rs
 +++ b/src/layout/mod.rs
 @@ -706,7 +706,7 @@
@@ -223,52 +166,6 @@
      flowchart::finalize::finalize_graph_layout(graph, nodes, edges, subgraphs, theme, config)
  }
  
---- a/src/layout/pie.rs
-+++ b/src/layout/pie.rs
-@@ -37,7 +37,10 @@
- /// Horizontal extent of an outside label measured from the pie center,
- /// including the label background rect padding.
- pub(crate) fn pie_outside_label_extent(radius: f32, font_size: f32, label_width: f32) -> f32 {
--    radius + pie_outside_label_bump(font_size, radius) + label_width + pie_outside_label_pad_x(font_size)
-+    radius
-+        + pie_outside_label_bump(font_size, radius)
-+        + label_width
-+        + pie_outside_label_pad_x(font_size)
- }
- 
- fn sanitize_pie_value(value: f32) -> f32 {
-@@ -202,11 +205,8 @@
-             if !outside {
-                 continue;
-             }
--            let extent = pie_outside_label_extent(
--                radius,
--                theme.pie_section_text_size,
--                slice.label.width,
--            );
-+            let extent =
-+                pie_outside_label_extent(radius, theme.pie_section_text_size, slice.label.width);
-             let mid_angle = (slice.start_angle + slice.end_angle) / 2.0;
-             if mid_angle.cos() >= 0.0 {
-                 right_outside_extent = right_outside_extent.max(extent);
-@@ -222,14 +222,13 @@
-         .as_ref()
-         .map(|text| text.width / 2.0)
-         .unwrap_or(0.0);
--    let left_needed = (left_outside_extent + pie_cfg.margin * 0.35)
--        .max(title_half_width + pie_cfg.margin * 0.25);
-+    let left_needed =
-+        (left_outside_extent + pie_cfg.margin * 0.35).max(title_half_width + pie_cfg.margin * 0.25);
-     let left_shift = (left_needed - center_x).max(0.0);
-     center_x += left_shift;
- 
-     let legend_x = center_x
--        + (radius + pie_cfg.margin * 0.6)
--            .max(right_outside_extent + pie_cfg.margin * 0.35);
-+        + (radius + pie_cfg.margin * 0.6).max(right_outside_extent + pie_cfg.margin * 0.35);
- 
-     for (idx, (label, color)) in legend_items.into_iter().enumerate() {
-         let vertical = idx as f32 * legend_item_height - legend_offset;
 --- a/src/layout/sequence.rs
 +++ b/src/layout/sequence.rs
 @@ -39,6 +39,8 @@
@@ -773,22 +670,6 @@
  }
  
  #[derive(Debug, Clone)]
---- a/src/parser.rs
-+++ b/src/parser.rs
-@@ -5300,9 +5300,10 @@
-     // subgraph node sets overlap and their boxes are forced to overlap.
-     // Membership in the current stack chain (ancestors) is fine: that is how
-     // nested subgraphs are represented here.
--    let claimed_elsewhere = graph.subgraphs.iter().enumerate().any(|(idx, sub)| {
--        !subgraph_stack.contains(&idx) && sub.nodes.iter().any(|n| n == node_id)
--    });
-+    let claimed_elsewhere =
-+        graph.subgraphs.iter().enumerate().any(|(idx, sub)| {
-+            !subgraph_stack.contains(&idx) && sub.nodes.iter().any(|n| n == node_id)
-+        });
-     if claimed_elsewhere {
-         return;
-     }
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -5,13 +5,14 @@
@@ -1208,101 +1089,3 @@
          neg_size = -size,
          half = half,
          neg_half = -half,
---- a/src/theme.rs
-+++ b/src/theme.rs
-@@ -190,19 +190,17 @@
-         // theme-dark.js overrides cScale1..12 with a fixed dark palette and
-         // maps pie1..pie12 straight onto it.
-         let pie_colors = [
--            "#0b0000", "#4d1037", "#3f5258", "#4f2f1b", "#6e0a0a", "#3b0048", "#995a01",
--            "#154706", "#161722", "#00296f", "#01629c", "#010029",
-+            "#0b0000", "#4d1037", "#3f5258", "#4f2f1b", "#6e0a0a", "#3b0048", "#995a01", "#154706",
-+            "#161722", "#00296f", "#01629c", "#010029",
-         ]
-         .map(|value| value.to_string());
-         let git_colors = [
-             // git0 = lighten(secondary, 20); git1..7 = lighten(cScale2.., 10-20)
--            "#797d7d", "#a12273", "#6a8993", "#9b5c35", "#cc1212", "#65007b", "#cc7801",
--            "#31a50e",
-+            "#797d7d", "#a12273", "#6a8993", "#9b5c35", "#cc1212", "#65007b", "#cc7801", "#31a50e",
-         ]
-         .map(|value| value.to_string());
-         let git_inv_colors = [
--            "#868282", "#5edd8c", "#95766c", "#64a3ca", "#33eded", "#9aff84", "#3387fe",
--            "#ce5af1",
-+            "#868282", "#5edd8c", "#95766c", "#64a3ca", "#33eded", "#9aff84", "#3387fe", "#ce5af1",
-         ]
-         .map(|value| value.to_string());
-         Self {
-@@ -271,19 +269,17 @@
-         let tertiary_color = "#e1efc0".to_string();
-         // theme-forest.js pie1..pie12 derivation (adjust h/l on base colors).
-         let pie_colors = [
--            "#cde498", "#cdffb2", "#e1efc0", "#8cb42f", "#6aff19", "#33b52e", "#70d990",
--            "#d99070", "#98cde4", "#1a6330", "#63301a", "#1a4d63",
-+            "#cde498", "#cdffb2", "#e1efc0", "#8cb42f", "#6aff19", "#33b52e", "#70d990", "#d99070",
-+            "#98cde4", "#1a6330", "#63301a", "#1a4d63",
-         ]
-         .map(|value| value.to_string());
-         // git0..7 = darken(adjusted primary/secondary/tertiary, 25)
-         let git_colors = [
--            "#9bc834", "#7aff33", "#b1d55a", "#c8ab34", "#c86134", "#c83452", "#34c861",
--            "#349bc8",
-+            "#9bc834", "#7aff33", "#b1d55a", "#c8ab34", "#c86134", "#c83452", "#34c861", "#349bc8",
-         ]
-         .map(|value| value.to_string());
-         let git_inv_colors = [
--            "#6437cb", "#8500cc", "#4e2aa5", "#3754cb", "#379ecb", "#37cbad", "#cb379e",
--            "#cb6437",
-+            "#6437cb", "#8500cc", "#4e2aa5", "#3754cb", "#379ecb", "#37cbad", "#cb379e", "#cb6437",
-         ]
-         .map(|value| value.to_string());
-         Self {
-@@ -351,19 +347,17 @@
-         // theme-neutral.js maps pie1..pie11 onto its fixed grey cScale1..11
-         // and wraps pie12 back to cScale0 (#555).
-         let pie_colors = [
--            "#f4f4f4", "#555555", "#bbbbbb", "#777777", "#999999", "#dddddd", "#ffffff",
--            "#dddddd", "#bbbbbb", "#999999", "#777777", "#555555",
-+            "#f4f4f4", "#555555", "#bbbbbb", "#777777", "#999999", "#dddddd", "#ffffff", "#dddddd",
-+            "#bbbbbb", "#999999", "#777777", "#555555",
-         ]
-         .map(|value| value.to_string());
-         // git0 = darken(pie1, 25), git1..7 = pie2..8
-         let git_colors = [
--            "#b4b4b4", "#555555", "#bbbbbb", "#777777", "#999999", "#dddddd", "#ffffff",
--            "#dddddd",
-+            "#b4b4b4", "#555555", "#bbbbbb", "#777777", "#999999", "#dddddd", "#ffffff", "#dddddd",
-         ]
-         .map(|value| value.to_string());
-         let git_inv_colors = [
--            "#4b4b4b", "#aaaaaa", "#444444", "#888888", "#666666", "#222222", "#000000",
--            "#222222",
-+            "#4b4b4b", "#aaaaaa", "#444444", "#888888", "#666666", "#222222", "#000000", "#222222",
-         ]
-         .map(|value| value.to_string());
-         Self {
-@@ -575,10 +569,7 @@
-     #[test]
-     fn theme_from_name_resolves_builtin_presets() {
-         assert_eq!(Theme::from_name("dark").unwrap().background, "#333333");
--        assert_eq!(
--            Theme::from_name("forest").unwrap().primary_color,
--            "#cde498"
--        );
-+        assert_eq!(Theme::from_name("forest").unwrap().primary_color, "#cde498");
-         assert_eq!(
-             Theme::from_name("neutral").unwrap().primary_color,
-             "#eeeeee"
---- a/src/validator.rs
-+++ b/src/validator.rs
-@@ -628,8 +628,7 @@
- 
-     #[test]
-     fn block_beta_named_group_end_passes() {
--        let input =
--            "block-beta\ncolumns 3\na b c\nblock:group1[\"Group One\"]\nd\ne\nend\nf\ngroup1 --> f\n";
-+        let input = "block-beta\ncolumns 3\na b c\nblock:group1[\"Group One\"]\nd\ne\nend\nf\ngroup1 --> f\n";
-         assert!(validate(input).is_ok(), "got {:?}", validate(input).err());
-     }
- 

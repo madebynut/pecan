@@ -1,5 +1,5 @@
 ﻿; Windows installer for Pecan, built by scripts/bundle-windows.ps1 with Inno Setup 6.
-; ISCC /DVersion=1.0.0-beta.1 /DNumericVersion=1.0.0.0 /DSource=<staged dir> /DOutput=<dir> pecan.iss
+; ISCC /DVersion=1.0.0 /DNumericVersion=1.0.0.0 /DSource=<staged dir> /DOutput=<dir> pecan.iss
 #ifndef Version
   #error Pass /DVersion=<Cargo version>
 #endif

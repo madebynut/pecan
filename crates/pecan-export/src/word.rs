@@ -122,11 +122,16 @@ pub(super) async fn docx(snapshot: &Snapshot, client: Arc<dyn HttpClient>) -> Re
                     }
                 }
                 let code = code.strip_suffix('\n').unwrap_or(&code);
-                if language.eq_ignore_ascii_case("mermaid") {
+                let diagram = if language.eq_ignore_ascii_case("mermaid") {
                     let _permit = snapshot.diagrams.slots.acquire().await;
-                    let diagram = renderer
+                    // A rejected diagram is exported as its source code block.
+                    renderer
                         .render_with_fonts(code, Appearance::Light, &prefs.diagram_fonts())
-                        .context("导出 Mermaid")?;
+                        .ok()
+                } else {
+                    None
+                };
+                if let Some(diagram) = diagram {
                     // Print resolution, within the whole-raster budget.
                     let scale = diagram.max_scale().min(3.);
                     let png = diagram.png_region(Region::whole(&diagram, scale), None)?;
@@ -167,27 +172,27 @@ pub(super) async fn docx(snapshot: &Snapshot, client: Arc<dyn HttpClient>) -> Re
             Event::InlineMath(ref source) | Event::DisplayMath(ref source) => {
                 let display = matches!(event, Event::DisplayMath(_));
                 let _permit = snapshot.math.slots.acquire().await;
-                let formula = snapshot
-                    .math
-                    .renderer
-                    .render(
-                        source,
-                        Presentation {
-                            font: if prefs.math_font == "modern" {
-                                MathFont::LatinModern
-                            } else {
-                                MathFont::StixTwo
-                            },
-                            style: if display {
-                                MathStyle::Display
-                            } else {
-                                MathStyle::Inline
-                            },
-                            font_size: prefs.math_size.round() as u8,
-                            color: 0x242424,
+                let Ok(formula) = snapshot.math.renderer.render(
+                    source,
+                    Presentation {
+                        font: if prefs.math_font == "modern" {
+                            MathFont::LatinModern
+                        } else {
+                            MathFont::StixTwo
                         },
-                    )
-                    .context("导出 LaTeX")?;
+                        style: if display {
+                            MathStyle::Display
+                        } else {
+                            MathStyle::Inline
+                        },
+                        font_size: prefs.math_size.round() as u8,
+                        color: 0x242424,
+                    },
+                ) else {
+                    // A rejected formula keeps its LaTeX source as inline code.
+                    out.code_span(&super::document::math_source(source, display));
+                    continue;
+                };
                 let (width, height) = formula.dimensions();
                 let size = (f64::from(width), f64::from(height));
                 let picture = out.media(formula.png().to_vec(), "png", size);
@@ -233,13 +238,6 @@ pub(super) async fn docx(snapshot: &Snapshot, client: Arc<dyn HttpClient>) -> Re
                     out.html(raw, &mut images, renderer).await?;
                 }
             }
-            Event::Start(Tag::BlockQuote(kind)) => {
-                ensure!(
-                    out.frames.len() < MAX_NOTE_DEPTH,
-                    "Word 引用块嵌套超过 32 层"
-                );
-                out.event(Event::Start(Tag::BlockQuote(kind)));
-            }
             event => out.event(event),
         }
         ensure!(out.size() <= MAX_OUTPUT, "Word 文档超过 128 MiB 导出预算");
@@ -260,10 +258,21 @@ enum Kind {
 }
 
 enum Block {
-    Quote,
-    List { num: u32, level: u32 },
-    Item { numbered: bool },
-    Footnote { label: String, pending: bool },
+    /// `framed` is false past [`MAX_NOTE_DEPTH`] frames.
+    Quote {
+        framed: bool,
+    },
+    List {
+        num: u32,
+        level: u32,
+    },
+    Item {
+        numbered: bool,
+    },
+    Footnote {
+        label: String,
+        pending: bool,
+    },
 }
 
 #[derive(Default)]
@@ -315,6 +324,56 @@ struct Table {
     column: usize,
     head: bool,
     filled: bool,
+    /// Body offset of this table's `<w:tbl>`; its width markers follow it.
+    start: usize,
+    /// Body offset of the open cell's content.
+    cell: usize,
+    /// Per column, in twips: longest unbreakable run and single-line width.
+    minimum: Vec<u32>,
+    natural: Vec<u32>,
+}
+
+/// Replaced at `table_end` once every cell is measured. Control characters
+/// never reach the body, because `escape_into` drops them from text.
+const GRID_MARK: &str = "\u{1}grid\u{1}";
+fn cell_width_mark(column: usize) -> String {
+    format!("\u{1}tcw{column}\u{1}")
+}
+
+/// Append `xml` to `out` with its first [`GRID_MARK`] replaced by `grid` and each
+/// [`cell_width_mark`] by that column's width, in one pass. Cells beyond the
+/// header's column count keep no explicit width.
+fn fill_table_marks(out: &mut String, xml: &str, grid: &str, widths: &[u32]) {
+    out.reserve(xml.len() + grid.len() + widths.len() * 32);
+    let mut grid = Some(grid);
+    let mut rest = xml;
+    while let Some(at) = rest.find('\u{1}') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix(GRID_MARK)
+            && let Some(grid) = grid.take()
+        {
+            out.push_str(grid);
+            rest = after;
+        } else if let Some(mark) = rest.strip_prefix("\u{1}tcw") {
+            let end = mark.find('\u{1}');
+            let digits = end.map_or(mark, |end| &mark[..end]);
+            // Only the exact text `cell_width_mark` writes, so no leading zeros.
+            let width = digits
+                .parse::<usize>()
+                .ok()
+                .filter(|column| end.is_some() && column.to_string() == digits)
+                .and_then(|column| widths.get(column));
+            if let Some(width) = width {
+                let _ = write!(out, "<w:tcW w:w=\"{width}\" w:type=\"dxa\"/>");
+            }
+            rest = end.map_or("", |end| &mark[end + 1..]);
+        } else {
+            out.push('\u{1}');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
 }
 
 #[derive(Clone)]
@@ -509,8 +568,13 @@ impl Docx {
                 Tag::Paragraph => self.begin(self.default_kind()),
                 Tag::Heading { level, .. } => self.begin(Kind::Heading(level as u8)),
                 Tag::BlockQuote(_) => {
-                    self.push(Block::Quote);
-                    self.frame_start(FrameStyle::Quote);
+                    // Past the frame limit a quote keeps its text and quote style
+                    // inside the innermost frame instead of failing the export.
+                    let framed = self.frames.len() < MAX_NOTE_DEPTH;
+                    self.push(Block::Quote { framed });
+                    if framed {
+                        self.frame_start(FrameStyle::Quote);
+                    }
                 }
                 Tag::List(start) => {
                     // numbering.xml defines Word's nine levels, 0 through 8.
@@ -543,8 +607,12 @@ impl Docx {
             Event::End(tag) => match tag {
                 TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::HtmlBlock => self.end(),
                 TagEnd::BlockQuote(_) => {
+                    let framed =
+                        !matches!(self.blocks.last(), Some(Block::Quote { framed: false }));
                     self.pop();
-                    self.frame_end();
+                    if framed {
+                        self.frame_end();
+                    }
                 }
                 TagEnd::List(_) | TagEnd::Item | TagEnd::FootnoteDefinition => self.pop(),
                 TagEnd::Table => self.table_end(),
@@ -615,7 +683,7 @@ impl Docx {
         let quotes = self
             .blocks
             .iter()
-            .filter(|block| matches!(block, Block::Quote))
+            .filter(|block| matches!(block, Block::Quote { .. }))
             .count() as u32;
         // The innermost item's first paragraph carries the bullet or number; later
         // paragraphs of the item align with its text.
@@ -1028,19 +1096,23 @@ impl Docx {
         let width = self.content_width();
         // Borders and width are repeated as direct formatting: some readers ignore
         // table-style borders and percentage widths.
+        // Autofit lets Word widen columns past the page for long unbreakable
+        // runs (paths, identifiers), cutting the right edge off. A fixed grid
+        // sized like the PDF's automatic layout wraps inside the page instead.
+        let start = self.body.len();
         let _ = write!(
             self.body,
-            "<w:tbl><w:tblPr><w:tblStyle w:val=\"PecanTable\"/><w:tblW w:w=\"{width}\" w:type=\"dxa\"/>{TABLE_BORDERS}<w:tblLayout w:type=\"autofit\"/>{TABLE_MARGINS}<w:tblLook w:val=\"04A0\" w:firstRow=\"1\" w:lastRow=\"0\" w:firstColumn=\"0\" w:lastColumn=\"0\" w:noHBand=\"1\" w:noVBand=\"1\"/></w:tblPr><w:tblGrid>"
+            "<w:tbl><w:tblPr><w:tblStyle w:val=\"PecanTable\"/><w:tblW w:w=\"{width}\" w:type=\"dxa\"/>{TABLE_BORDERS}<w:tblLayout w:type=\"fixed\"/>{TABLE_MARGINS}<w:tblLook w:val=\"04A0\" w:firstRow=\"1\" w:lastRow=\"0\" w:firstColumn=\"0\" w:lastColumn=\"0\" w:noHBand=\"1\" w:noVBand=\"1\"/></w:tblPr>{GRID_MARK}"
         );
-        for _ in 0..columns {
-            let _ = write!(self.body, "<w:gridCol w:w=\"{}\"/>", width / columns);
-        }
-        self.body.push_str("</w:tblGrid>");
         self.table = Some(Table {
             aligns,
             column: 0,
             head: false,
             filled: false,
+            start,
+            cell: start,
+            minimum: vec![0; columns as usize],
+            natural: vec![0; columns as usize],
         });
     }
     fn row_start(&mut self, head: bool) {
@@ -1066,12 +1138,16 @@ impl Docx {
         let head = self.table.as_ref().is_some_and(|table| table.head);
         // Explicit cell fill keeps nested tables independent of their container.
         let fill = if head { "F5F5F5" } else { "FFFFFF" };
+        let column = self.table.as_ref().map_or(0, |table| table.column);
         let _ = write!(
             self.body,
-            "<w:tc><w:tcPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{fill}\"/><w:vAlign w:val=\"center\"/></w:tcPr>"
+            "<w:tc><w:tcPr>{}<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{fill}\"/><w:vAlign w:val=\"center\"/></w:tcPr>",
+            cell_width_mark(column)
         );
+        let cell = self.body.len();
         if let Some(table) = &mut self.table {
             table.filled = false;
+            table.cell = cell;
         }
     }
     fn cell_end(&mut self) {
@@ -1081,6 +1157,16 @@ impl Docx {
         }
         self.end();
         self.cell_final();
+        if let Some(table) = &mut self.table {
+            let (minimum, natural) = measure_cell(&self.body[table.cell..]);
+            if let (Some(low), Some(high)) = (
+                table.minimum.get_mut(table.column),
+                table.natural.get_mut(table.column),
+            ) {
+                *low = (*low).max(minimum + CELL_EDGES);
+                *high = (*high).max(natural + CELL_EDGES);
+            }
+        }
         self.body.push_str("</w:tc>");
         if let Some(table) = &mut self.table {
             table.column += 1;
@@ -1089,7 +1175,16 @@ impl Docx {
     fn table_end(&mut self) {
         self.end();
         self.body.push_str("</w:tbl>");
-        self.table = None;
+        if let Some(table) = self.table.take() {
+            let widths = column_widths(&table.minimum, &table.natural, self.content_width());
+            let mut grid = String::from("<w:tblGrid>");
+            for width in &widths {
+                let _ = write!(grid, "<w:gridCol w:w=\"{width}\"/>");
+            }
+            grid.push_str("</w:tblGrid>");
+            let xml = self.body.split_off(table.start);
+            fill_table_marks(&mut self.body, &xml, &grid, &widths);
+        }
         // Separates adjacent tables, which Word would otherwise merge.
         self.separate("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/></w:pPr></w:p>");
     }
@@ -1442,6 +1537,115 @@ fn word_font(font: &str) -> String {
     escaped
 }
 
+/// Left and right cell margins (`TABLE_MARGINS`) plus a little slack.
+const CELL_EDGES: u32 = 2 * 140 + 40;
+
+/// Estimated (longest unbreakable run, longest paragraph) in twips for a cell's
+/// WordprocessingML. Text is 10 pt; wide (CJK) characters are 1 em and break
+/// anywhere, others about 0.55 em. Pictures count at their extent.
+fn measure_cell(xml: &str) -> (u32, u32) {
+    const NARROW: u32 = 112;
+    const WIDE: u32 = 200;
+    let (mut minimum, mut natural) = (0u32, 0u32);
+    for paragraph in xml.split("</w:p>") {
+        let (mut line, mut word) = (0u32, 0u32);
+        let mut rest = paragraph;
+        while let Some(open) = rest.find('<') {
+            let Some(close) = rest[open..].find('>') else {
+                break;
+            };
+            let tag = &rest[open..open + close + 1];
+            rest = &rest[open + close + 1..];
+            if let Some(extent) = tag.strip_prefix("<wp:extent cx=\"") {
+                let emu: u64 = extent
+                    .split('"')
+                    .next()
+                    .and_then(|cx| cx.parse().ok())
+                    .unwrap_or(0);
+                let twips = u32::try_from(emu / 635).unwrap_or(u32::MAX);
+                minimum = minimum.max(twips);
+                line = line.saturating_add(twips);
+                continue;
+            }
+            if !(tag == "<w:t>" || tag.starts_with("<w:t ")) {
+                continue;
+            }
+            let end = rest.find("</w:t>").unwrap_or(rest.len());
+            for c in decode_entities(&rest[..end]).chars() {
+                if c.is_whitespace() && !no_break_space(c) {
+                    minimum = minimum.max(word);
+                    word = 0;
+                    line += NARROW;
+                } else if wide_in_cell(c) {
+                    minimum = minimum.max(word).max(WIDE);
+                    word = 0;
+                    line += WIDE;
+                } else {
+                    word += NARROW;
+                    line += NARROW;
+                }
+            }
+            rest = &rest[end..];
+        }
+        minimum = minimum.max(word);
+        natural = natural.max(line);
+    }
+    (minimum, natural)
+}
+
+/// Characters measured at 1 em that break anywhere: East Asian wide and fullwidth
+/// characters, plus emoji and the symbol blocks of the task-list boxes, which
+/// Word also draws about 1 em wide.
+fn wide_in_cell(c: char) -> bool {
+    super::pdf::text::wide(c) || matches!(c as u32, 0x2600..=0x27BF | 0x1F000..=0x1FAFF)
+}
+
+/// Spaces that keep their neighbours on one line.
+fn no_break_space(c: char) -> bool {
+    matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}')
+}
+
+/// The PDF's automatic table layout: natural widths when they fit, minimum
+/// widths scaled down when even those overflow, interpolated in between.
+fn column_widths(minimum: &[u32], natural: &[u32], available: u32) -> Vec<u32> {
+    let columns = minimum.len().max(1);
+    let low: u64 = minimum.iter().map(|&w| u64::from(w)).sum();
+    let high: u64 = natural.iter().map(|&w| u64::from(w)).sum();
+    let available = u64::from(available);
+    let mut widths: Vec<u64> = if high == 0 {
+        vec![available / columns as u64; columns]
+    } else if high <= available {
+        natural
+            .iter()
+            .map(|&w| u64::from(w) * available / high)
+            .collect()
+    } else if low >= available {
+        minimum
+            .iter()
+            .map(|&w| u64::from(w) * available / low.max(1))
+            .collect()
+    } else {
+        minimum
+            .iter()
+            .zip(natural)
+            .map(|(&min, &max)| {
+                let (min, max) = (u64::from(min), u64::from(max));
+                min + (max - min) * (available - low) / (high - low).max(1)
+            })
+            .collect()
+    };
+    widths.resize(columns, 0);
+    // Rounding leftovers go to the last column so the grid spans the page.
+    let sum: u64 = widths.iter().sum();
+    if let Some(last) = widths.last_mut() {
+        *last += available.saturating_sub(sum);
+    }
+    widths
+        .into_iter()
+        .map(|w| u32::try_from(w).unwrap_or(u32::MAX))
+        .collect()
+}
+
 /// XML text and attribute escaping that also drops characters XML 1.0 forbids.
 fn escape_into(output: &mut String, text: &str) {
     for character in text.chars() {
@@ -1673,6 +1877,34 @@ mod tests {
         }
         let xml = read_part(&mut package, "word/document.xml");
         assert!(xml.contains("第 11 层"), "the deepest item is kept");
+    }
+    #[test]
+    fn quotes_deeper_than_the_frame_limit_keep_their_text_in_the_innermost_frame() {
+        let quotes = |depth: usize| -> String {
+            (1..=depth)
+                .map(|level| format!("{} 第 {level} 层\n", ">".repeat(level)))
+                .collect::<String>()
+                + "\n正文\n"
+        };
+        let deep = document_xml(&quotes(MAX_NOTE_DEPTH + 8));
+        assert_eq!(
+            deep.matches("<w:tblCaption w:val=\"引用块\"/>").count(),
+            MAX_NOTE_DEPTH
+        );
+        for level in 1..=MAX_NOTE_DEPTH + 8 {
+            assert!(
+                deep.contains(&format!("第 {level} 层")),
+                "level {level} is kept"
+            );
+        }
+        assert!(deep.contains("正文"));
+        roxmltree::Document::parse(&deep).expect("frames stay balanced");
+        // Within the limit every quote still has its own frame.
+        let limit = document_xml(&quotes(MAX_NOTE_DEPTH));
+        assert_eq!(
+            limit.matches("<w:tblCaption w:val=\"引用块\"/>").count(),
+            MAX_NOTE_DEPTH
+        );
     }
     #[test]
     fn raw_html_spanning_lines_drops_comments_and_styles_and_keeps_its_image() {
@@ -2106,6 +2338,102 @@ mod tests {
                 "plain and decorated cells share native leading without capsule margins"
             );
         }
+    }
+
+    #[test]
+    fn wide_tables_use_a_fixed_grid_inside_the_page() {
+        let source = "| 域 | proto | 实现 | 注册 |\n| --- | --- | --- | --- |\n| mgt | `api/mgt/api.proto` | `internal/app/biz/mgt` | `mgt.RegisterMgtServiceHTTPServer` |\n| private | `api/private/api.proto` | `internal/app/biz/private` | `private.RegisterPrivateServiceHTTPServer` |\n";
+        let mut out = Docx::default();
+        for event in crate::table::events(source) {
+            out.event(event);
+        }
+        assert!(out.body.contains("<w:tblLayout w:type=\"fixed\"/>"));
+        assert!(
+            !out.body.contains('\u{1}'),
+            "every width marker is replaced"
+        );
+        let grid: Vec<u32> = out
+            .body
+            .split("<w:gridCol w:w=\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(grid.len(), 4);
+        assert_eq!(grid.iter().sum::<u32>(), CONTENT_TWIPS);
+        assert!(
+            grid[0] < grid[3],
+            "short columns give room to long ones: {grid:?}"
+        );
+        assert_eq!(out.body.matches("<w:tcW ").count(), 12);
+    }
+
+    #[test]
+    fn table_marks_fill_in_one_pass_like_per_column_replacement() {
+        // Header-sized columns, an extra cell past them, and a nested table.
+        let source = "| 一 | two | 三三 | four |\n| --- | :-: | --: | --- |\n| `a` | **b** | 中文内容 | d |\n| e | f<br>g | h | i |\n";
+        let mut out = Docx::default();
+        let mut events: Vec<_> = crate::table::events(source).collect();
+        let end = events.pop();
+        assert!(matches!(end, Some(Event::End(TagEnd::Table))));
+        for event in events {
+            out.event(event);
+        }
+        // An extra cell beyond the header's four columns.
+        out.event(Event::Start(Tag::TableRow));
+        for _ in 0..5 {
+            out.event(Event::Start(Tag::TableCell));
+            out.event(Event::Text("x".into()));
+            out.event(Event::End(TagEnd::TableCell));
+        }
+        out.event(Event::End(TagEnd::TableRow));
+        out.end();
+        // `table_end` measures the available width outside the table.
+        let table = out.table.take().unwrap();
+        let widths = column_widths(&table.minimum, &table.natural, out.content_width());
+        let mut grid = String::from("<w:tblGrid>");
+        for width in &widths {
+            let _ = write!(grid, "<w:gridCol w:w=\"{width}\"/>");
+        }
+        grid.push_str("</w:tblGrid>");
+        // The previous implementation, one replacement per column.
+        let mut expected =
+            format!("{}</w:tbl>", &out.body[table.start..]).replacen(GRID_MARK, &grid, 1);
+        for (column, width) in widths.iter().enumerate() {
+            expected = expected.replace(
+                &cell_width_mark(column),
+                &format!("<w:tcW w:w=\"{width}\" w:type=\"dxa\"/>"),
+            );
+        }
+        while let Some(start) = expected.find("\u{1}tcw") {
+            let end = expected[start + 1..]
+                .find('\u{1}')
+                .map_or(expected.len(), |offset| start + offset + 2);
+            expected.replace_range(start..end, "");
+        }
+        let start = table.start;
+        out.table = Some(table);
+        out.event(Event::End(TagEnd::Table));
+        assert_eq!(&out.body[start..start + expected.len()], expected);
+        assert!(!out.body.contains('\u{1}'));
+        assert_eq!(
+            out.body.matches("<w:tcW ").count(),
+            16,
+            "the fifth cell has none"
+        );
+    }
+
+    #[test]
+    fn cell_width_estimates_treat_only_east_asian_text_as_wide() {
+        let cell = |text: &str| measure_cell(&format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"));
+        // Dashes, ellipses, arrows and curly quotes are narrow and do not break.
+        assert_eq!(cell("a—b…c→d“e”"), (10 * 112, 10 * 112));
+        // A no-break space joins its neighbours; a normal space breaks.
+        assert_eq!(cell("10\u{a0}km"), (5 * 112, 5 * 112));
+        assert_eq!(cell("10 km"), (2 * 112, 5 * 112));
+        // CJK, kana, Hangul, fullwidth forms and CJK punctuation are 1 em and break.
+        assert_eq!(cell("中かが한Ａ。"), (200, 6 * 200));
+        // The task-list boxes stay wide, as before.
+        assert_eq!(cell("☑"), (200, 200));
     }
 
     #[test]

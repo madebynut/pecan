@@ -120,8 +120,8 @@ impl Reader {
             self.active = index;
             cx.notify();
         } else {
-            self.active = old_index.min(self.tabs.len() - 1);
-            self.activate(self.active, cx);
+            // The closed tab was suspended above; the tab now shown is a switch all the same.
+            self.show(old_index.min(self.tabs.len() - 1), true, cx);
         }
         self.focus_document(window, cx);
     }
@@ -303,6 +303,10 @@ impl Reader {
         if switched && let Some(tab) = self.tabs.get(self.active) {
             tab.view.update(cx, |view, cx| view.suspend(cx));
         }
+        self.show(index, switched, cx);
+    }
+    /// Make `index` the active tab; `switched` means another tab was shown before it.
+    fn show(&mut self, index: usize, switched: bool, cx: &mut Context<Self>) {
         self.active = index;
         // Transient messages belong to the tab they came from; show the new document's summary.
         if let Some(summary) = self.document_summary(cx) {
@@ -388,6 +392,7 @@ mod tests {
                         view,
                         resources: None,
                         edit: None,
+                        guide: false,
                     });
                 }
                 reader.active = 1;
@@ -616,5 +621,48 @@ mod tests {
         });
         visual.update(draw);
         assert!(visual.debug_bounds("empty-reader").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_active_tab_checks_the_shown_tab_for_external_changes(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.md");
+        let second = directory.path().join("second.md");
+        std::fs::write(&first, "# Before").unwrap();
+        std::fs::write(&second, "# Second").unwrap();
+        let (handle, reader) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| Reader::new(None, pecan_config::startup::Launch::Returning, window, cx))
+            })
+            .unwrap()
+        });
+        let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+        visual.update(|_, cx| {
+            reader.update(cx, |reader, cx| {
+                reader.prefs.update(cx, |prefs, cx| {
+                    prefs.change(|data| data.auto_reload = true, cx)
+                });
+                reader.open_paths(vec![first.clone(), second.clone()], cx);
+            })
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let state = reader.read(cx);
+            assert_eq!(state.tabs.len(), 2);
+            assert_eq!(state.tabs[state.active].path.as_ref(), Some(&second));
+        });
+        // The background tab is not watched, so this change is only seen when it is shown.
+        std::fs::write(&first, "# After").unwrap();
+        visual.update(|window, cx| {
+            reader.update(cx, |reader, cx| reader.close_tab(reader.active, window, cx))
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let state = reader.read(cx);
+            let tab = &state.tabs[state.active];
+            assert_eq!(tab.path.as_ref(), Some(&first));
+            assert_eq!(tab.view.read(cx).document.headings()[0].title(), "After");
+        });
     }
 }

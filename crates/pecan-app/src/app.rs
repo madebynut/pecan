@@ -82,6 +82,9 @@ struct Tab {
     view: Entity<DocumentView>,
     resources: Option<Arc<pecan_import::Resources>>,
     edit: Option<editing::Session>,
+    /// The built-in guide; Help returns to it while it has no file path. A recovered
+    /// path-less draft is not the guide.
+    guide: bool,
 }
 
 pub(crate) struct Reader {
@@ -110,6 +113,8 @@ pub(crate) struct Reader {
     /// The document `matches` index into; a source edit, save or reload replaces it.
     matched: Option<Arc<pecan_document::Document>>,
     match_index: usize,
+    /// More results exist beyond those in `matches`; read only while `matches` is non-empty.
+    matches_truncated: bool,
     status: String,
     load_revision: u64,
     /// Reloads of an open tab run beside tab opens: neither may cancel the other.
@@ -133,6 +138,9 @@ pub(crate) struct Reader {
     queued: Vec<PathBuf>,
     drafts: editing::Drafts,
 }
+
+/// The guide tab's title, also the Help menu item that opens it.
+const GUIDE_TITLE: &str = "碧果使用指南";
 
 /// The bundled guide is immutable and references no local files; reopened Help tabs share it.
 fn welcome_view(
@@ -202,10 +210,11 @@ impl Reader {
             vec![Tab {
                 path: None,
                 identity: None,
-                title: "欢迎使用碧果".into(),
+                title: GUIDE_TITLE.into(),
                 view: welcome_view(&queue, &math, cx),
                 resources: None,
                 edit: None,
+                guide: true,
             }]
         } else {
             Vec::new()
@@ -266,6 +275,7 @@ impl Reader {
             matches: Arc::default(),
             matched: None,
             match_index: 0,
+            matches_truncated: false,
             status: "就绪 · 本地文件 · 原生图表".into(),
             load_revision: 0,
             reload_revision: 0,
@@ -485,6 +495,7 @@ impl Reader {
                                 view,
                                 resources: Some(resources),
                                 edit: None,
+                                guide: false,
                             });
                             reader.active = reader.tabs.len() - 1;
                         }
@@ -786,16 +797,19 @@ impl Reader {
         let executor = cx.background_executor().clone();
         let background = cx.background_spawn(async move {
             executor.timer(Duration::from_millis(180)).await;
-            SearchQuery::new(&query).map_or_else(Vec::new, |query| query.find(&document))
+            SearchQuery::new(&query)
+                .map_or_else(Default::default, |query| query.find_capped(&document))
         });
         self.search_job = Some(cx.spawn(async move |weak, cx| {
-            let matches: Arc<[SearchMatch]> = background.await.into();
+            let (matches, truncated) = background.await;
+            let matches: Arc<[SearchMatch]> = matches.into();
             let _ = weak.update(cx, |reader, cx| {
                 if reader.search_revision != revision {
                     return;
                 }
                 view.update(cx, |view, cx| view.search(matches.clone(), cx));
                 reader.matches = matches;
+                reader.matches_truncated = truncated;
                 reader.matched = Some(searched);
                 reader.match_index = 0;
                 if !reader.matches.is_empty() {
@@ -851,6 +865,23 @@ impl Reader {
         self.reveal_match(cx);
         cx.notify();
     }
+    /// "current / total", with "+" when the search stopped at its result cap.
+    fn match_counter(&self) -> String {
+        format!(
+            "{} / {}{}",
+            if self.matches.is_empty() {
+                0
+            } else {
+                self.match_index + 1
+            },
+            self.matches.len(),
+            if self.matches_truncated && !self.matches.is_empty() {
+                "+"
+            } else {
+                ""
+            }
+        )
+    }
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .debug_selector(|| "document-search".into())
@@ -871,15 +902,7 @@ impl Reader {
             .child(
                 div()
                     .text_size(px(self.presented.ui_size as f32))
-                    .child(format!(
-                        "{} / {}",
-                        if self.matches.is_empty() {
-                            0
-                        } else {
-                            self.match_index + 1
-                        },
-                        self.matches.len()
-                    )),
+                    .child(self.match_counter()),
             )
             .child(
                 crate::ui::tool_button(
@@ -1147,7 +1170,11 @@ impl Reader {
         });
     }
     fn help(&mut self, cx: &mut Context<Self>) {
-        if let Some(index) = self.tabs.iter().position(|tab| tab.path.is_none()) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.guide && tab.path.is_none())
+        {
             self.activate(index, cx);
             return;
         }
@@ -1166,10 +1193,11 @@ impl Reader {
         self.tabs.push(Tab {
             path: None,
             identity: None,
-            title: "碧果使用指南".into(),
+            title: GUIDE_TITLE.into(),
             view,
             resources: None,
             edit: None,
+            guide: true,
         });
         self.activate(self.tabs.len() - 1, cx);
     }
@@ -1959,6 +1987,47 @@ impl Render for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[gpui_kit::test]
+    fn help_returns_to_the_guide_and_not_to_a_path_less_draft(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext as _, px, size};
+        for launch in [
+            pecan_config::startup::Launch::First,
+            pecan_config::startup::Launch::Returning,
+        ] {
+            let (_, reader) = cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::menus::install(cx);
+                gpui_kit::open_window(
+                    crate::native_window_options("帮助", cx, size(px(1280.), px(860.))),
+                    cx,
+                    |window, cx| cx.new(|cx| Reader::new(None, launch, window, cx)),
+                )
+                .unwrap()
+            });
+            settle(cx);
+            reader.update(cx, |reader, cx| {
+                reader.help(cx);
+                assert_eq!(reader.tabs.len(), 1, "{launch:?}");
+                assert!(reader.tabs[0].guide);
+                assert_eq!(reader.tabs[0].title, "碧果使用指南", "{launch:?}");
+                // A recovered draft of the guide or of a deleted file has no path either.
+                let view = welcome_view(&reader.queue, &reader.math, cx);
+                reader.tabs.push(Tab {
+                    path: None,
+                    identity: None,
+                    title: "草稿".into(),
+                    view,
+                    resources: None,
+                    edit: None,
+                    guide: false,
+                });
+                reader.activate(1, cx);
+                reader.help(cx);
+                assert_eq!(reader.active, 0, "{launch:?}: Help focuses the guide");
+                assert_eq!(reader.tabs.len(), 2);
+            });
+        }
+    }
     #[gpui_kit::test]
     fn status_summary_follows_the_active_tab(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::{AppContext as _, VisualTestContext, px, size};
