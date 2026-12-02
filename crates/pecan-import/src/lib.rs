@@ -354,8 +354,12 @@ fn adapt_inlines(inlines: &mut [Inline], targets: &[Option<String>], original: &
                         *source = ImageSource::External(target.clone());
                     }
                 }
+                // A leading `/` or `\` is rooted, not relative: on Windows `/etc/x.png` is
+                // not `is_absolute` but still names a file on the current drive.
                 ImageSource::External(target)
-                    if !target.contains(':') && !Path::new(target).is_absolute() =>
+                    if !target.contains(':')
+                        && !target.starts_with(['/', '\\'])
+                        && !Path::new(target).is_absolute() =>
                 {
                     // Package targets are URI references, so `%20` and `\` are resolved
                     // by URL rules against the document's folder.
@@ -393,6 +397,9 @@ mod tests {
         let mut inlines = vec![
             image("file:///etc/x.png"),
             image("/etc/x.png"),
+            image("\\Windows\\x.png"),
+            image("\\\\host\\share\\x.png"),
+            image("//host/share/x.png"),
             image("C:/Windows/x.png"),
             image("smb://host/share/x.png"),
             image("https://example.com/x.png"),
@@ -407,15 +414,15 @@ mod tests {
                 _ => unreachable!(),
             })
             .collect();
-        for source in &sources[..4] {
+        for source in &sources[..7] {
             assert!(matches!(source, ImageSource::Unavailable), "{source:?}");
         }
         assert!(
-            matches!(sources[4], ImageSource::External(url) if url == "https://example.com/x.png")
+            matches!(sources[7], ImageSource::External(url) if url == "https://example.com/x.png")
         );
-        assert!(matches!(sources[5], ImageSource::External(url) if url.starts_with("data:")));
+        assert!(matches!(sources[8], ImageSource::External(url) if url.starts_with("data:")));
         assert!(
-            matches!(sources[6], ImageSource::External(url) if url.starts_with("file://") && url.ends_with("/media/x.png"))
+            matches!(sources[9], ImageSource::External(url) if url.starts_with("file://") && url.ends_with("/media/x.png"))
         );
     }
 
