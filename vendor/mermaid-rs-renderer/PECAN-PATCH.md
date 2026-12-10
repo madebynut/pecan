@@ -22,6 +22,6 @@ PECAN-PATCH.diff records the changes:
 
 No parser, font engine, raster limits, or cache budgets are replaced. Tests live in crates/pecan-mermaid/tests/sequence_layout.rs and the existing renderer/GPUI tests. When upstream includes equivalent fixes, switch the workspace dependency back to the registry release and remove this vendor copy.
 
-Sequence message shafts stop 8 SVG units inside filled arrowheads. A separate unpainted path carries native SVG markers at the unchanged original endpoints. Self-call cubic routing is retained. Regression checks marker endpoint geometry and 800% tip raster pixels in both themes.
+Sequence message shafts stop 8 SVG units inside filled arrowheads. A separate unpainted path carries native SVG markers at the unchanged original endpoints. Self-calls are drawn as square loops (straight segments out, down and back) instead of a cubic curve. Regression checks marker endpoint geometry and 800% tip raster pixels in both themes.
 
 Sequence end triangles have equal tail x coordinates, keeping their base perpendicular to horizontal messages. Transformed SVG regression covers forward, reverse, self-call and start arrows without changing endpoint anchors.

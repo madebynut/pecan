@@ -1,8 +1,11 @@
 name: Check
-# Every pull request is formatted, linted, tested and audited on all three platforms
-# before it can merge. Packaging stays in the release workflow.
+# Every pull request, and every push to main, is formatted, linted, tested and audited
+# on all three platforms. main requires these checks before a pull request can merge.
+# Packaging stays in the release workflow.
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read

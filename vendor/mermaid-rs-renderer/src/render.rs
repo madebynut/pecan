@@ -724,7 +724,7 @@ pub fn render_svg_with_dimensions(
 
     if is_sequence {
         for (edge_idx, edge) in layout.edges.iter().enumerate() {
-            let d = sequence_message_path(&edge.points, edge.from == edge.to);
+            let d = sequence_message_path(&edge.points);
             let mut stroke = theme.line_color.clone();
             let edge_id = edge_dom_id(edge_idx);
             if let Some(color) = &edge.override_style.stroke {
@@ -762,7 +762,7 @@ pub fn render_svg_with_dimensions(
                 if edge.arrow_start { 8.0 } else { 0.0 },
                 if edge.arrow_end { 8.0 } else { 0.0 },
             );
-            let shaft_d = sequence_message_path(&shaft, edge.from == edge.to);
+            let shaft_d = sequence_message_path(&shaft);
             svg.push_str(&format!(
                 "<path id=\"{edge_id}\" class=\"edgePath\" data-edge-id=\"{edge_id}\" d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" {} stroke-linecap=\"butt\" stroke-linejoin=\"round\" />",
                 shaft_d, stroke, stroke_width, dash
@@ -6040,17 +6040,10 @@ fn edge_decoration_svg(
     format!("<g transform=\"translate({x:.2} {y:.2}) rotate({angle:.2})\">{shape}</g>")
 }
 
-fn sequence_message_path(points: &[(f32, f32)], self_call: bool) -> String {
-    if self_call && points.len() == 4 {
-        let (x, y) = points[0];
-        let (end_x, end_y) = points[3];
-        let control_x = x + (points[1].0 - x) * (4.0 / 3.0);
-        format!(
-            "M{x:.2},{y:.2} C{control_x:.2},{y:.2} {control_x:.2},{end_y:.2} {end_x:.2},{end_y:.2}"
-        )
-    } else {
-        points_to_path(points)
-    }
+/// Messages, self-calls included, are straight segments: a self-call is a
+/// square loop out to the right of the lifeline and back.
+fn sequence_message_path(points: &[(f32, f32)]) -> String {
+    points_to_path(points)
 }
 
 fn arrowhead_svg(point: (f32, f32), angle_deg: f32, stroke: &str, stroke_width: f32) -> String {

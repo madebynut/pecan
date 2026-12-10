@@ -750,10 +750,13 @@
              ));
          }
      }
-@@ -631,60 +630,9 @@
-         }
-     }
- 
+@@ -628,63 +627,12 @@
+                     Some(theme.primary_text_color.as_str()),
+                 ));
+             }
+-        }
+-    }
+-
 -    for frame in seq_data.map(|s| s.frames.as_slice()).unwrap_or_default() {
 -        let stroke = theme.primary_border_color.as_str();
 -        svg.push_str(&format!(
@@ -802,9 +805,9 @@
 -                false,
 -                None,
 -            ));
--        }
--    }
--
+         }
+     }
+ 
      for lifeline in seq_data.map(|s| s.lifelines.as_slice()).unwrap_or_default() {
          svg.push_str(&format!(
 -            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{}\" stroke-width=\"0.5\"/>",
@@ -817,7 +820,7 @@
      if is_sequence {
          for (edge_idx, edge) in layout.edges.iter().enumerate() {
 -            let d = points_to_path(&edge.points);
-+            let d = sequence_message_path(&edge.points, edge.from == edge.to);
++            let d = sequence_message_path(&edge.points);
              let mut stroke = theme.line_color.clone();
              let edge_id = edge_dom_id(edge_idx);
              if let Some(color) = &edge.override_style.stroke {
@@ -833,7 +836,7 @@
 +                if edge.arrow_start { 8.0 } else { 0.0 },
 +                if edge.arrow_end { 8.0 } else { 0.0 },
 +            );
-+            let shaft_d = sequence_message_path(&shaft, edge.from == edge.to);
++            let shaft_d = sequence_message_path(&shaft);
              svg.push_str(&format!(
 -                "<path id=\"{edge_id}\" class=\"edgePath\" data-edge-id=\"{edge_id}\" d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" {} {} {} stroke-linecap=\"round\" stroke-linejoin=\"round\" />",
 -                d, stroke, stroke_width, marker_end, marker_start, dash
@@ -1061,21 +1064,14 @@
      svg.push_str("<defs><marker id=\"crosshead\" markerWidth=\"15\" markerHeight=\"8\" orient=\"auto\" refX=\"16\" refY=\"4\"><path fill=\"black\" stroke=\"#000000\" stroke-width=\"1px\" d=\"M 9,2 V 6 L16,4 Z\" style=\"stroke-dasharray: 0, 0;\"/><path fill=\"none\" stroke=\"#000000\" stroke-width=\"1px\" d=\"M 0,1 L 6,7 M 6,1 L 0,7\" style=\"stroke-dasharray: 0, 0;\"/></marker></defs>");
      svg.push_str("<defs><marker id=\"filled-head\" refX=\"18\" refY=\"7\" markerWidth=\"20\" markerHeight=\"28\" orient=\"auto\"><path d=\"M 18,7 L9,13 L14,7 L9,1 Z\"/></marker></defs>");
  
-@@ -5961,13 +6040,25 @@
+@@ -5961,13 +6040,18 @@
      format!("<g transform=\"translate({x:.2} {y:.2}) rotate({angle:.2})\">{shape}</g>")
  }
  
-+fn sequence_message_path(points: &[(f32, f32)], self_call: bool) -> String {
-+    if self_call && points.len() == 4 {
-+        let (x, y) = points[0];
-+        let (end_x, end_y) = points[3];
-+        let control_x = x + (points[1].0 - x) * (4.0 / 3.0);
-+        format!(
-+            "M{x:.2},{y:.2} C{control_x:.2},{y:.2} {control_x:.2},{end_y:.2} {end_x:.2},{end_y:.2}"
-+        )
-+    } else {
-+        points_to_path(points)
-+    }
++/// Messages, self-calls included, are straight segments: a self-call is a
++/// square loop out to the right of the lifeline and back.
++fn sequence_message_path(points: &[(f32, f32)]) -> String {
++    points_to_path(points)
 +}
 +
  fn arrowhead_svg(point: (f32, f32), angle_deg: f32, stroke: &str, stroke_width: f32) -> String {

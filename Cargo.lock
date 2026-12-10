@@ -6048,7 +6048,7 @@ dependencies = [
 
 [[package]]
 name = "pecan-app"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6097,7 +6097,7 @@ dependencies = [
 
 [[package]]
 name = "pecan-assets"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "pecan-document",
  "roxmltree 0.21.2",
@@ -6105,7 +6105,7 @@ dependencies = [
 
 [[package]]
 name = "pecan-code"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "gpui-kit",
  "serde_json",
@@ -6113,7 +6113,7 @@ dependencies = [
 
 [[package]]
 name = "pecan-config"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "anyhow",
  "pecan-document",
@@ -6126,7 +6126,7 @@ dependencies = [
 
 [[package]]
 name = "pecan-document"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "dunce",
  "html5ever 0.40.1",
@@ -6138,7 +6138,7 @@ dependencies = [
 
 [[package]]
 name = "pecan-edit"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "blake3",
  "pecan-document",
@@ -6148,7 +6148,7 @@ dependencies = [
 
 [[package]]
 name = "pecan-export"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -6187,7 +6187,7 @@ dependencies = [
 
 [[package]]
 name = "pecan-format"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "anyhow",
  "async-lock",
@@ -6210,7 +6210,7 @@ dependencies = [
 
 [[package]]
 name = "pecan-import"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "anydoc",
  "pecan-document",
@@ -6221,7 +6221,7 @@ dependencies = [
 
 [[package]]
 name = "pecan-math"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "async-lock",
  "blake3",
@@ -6233,7 +6233,7 @@ dependencies = [
 
 [[package]]
 name = "pecan-mermaid"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "async-lock",
  "blake3",
@@ -6248,7 +6248,7 @@ dependencies = [
 
 [[package]]
 name = "pecan-network"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "anyhow",
  "async-lock",

@@ -303,17 +303,17 @@ impl Render for DiagramCard {
                     .h(size.height)
                     .into_any_element()
             } else {
+                // The final size is known: hold it with a skeleton until the pixels arrive.
                 div()
+                    .relative()
                     .w(size.width)
                     .h(size.height)
                     .text_color(cx.theme().muted_foreground)
-                    .when(self.image.is_none(), |this| {
-                        this.child(
-                            self.error
-                                .as_deref()
-                                .unwrap_or("正在准备清晰图表…")
-                                .to_owned(),
-                        )
+                    .when(self.image.is_none(), |this| match self.error.as_deref() {
+                        Some(error) => this.child(error.to_owned()),
+                        None => this.debug_selector(|| "diagram-skeleton".into()).child(
+                            crate::media::pending_skeleton(gpui_kit::assets::IconName::Network, cx),
+                        ),
                     })
                     .into_any_element()
             };
@@ -331,16 +331,28 @@ impl Render for DiagramCard {
                 .child(content)
                 .on_click(cx.listener(|view, _, window, cx| view.expand(window, cx)))
                 .into_any_element()
-        } else {
+        } else if let Some(error) = self.error.clone() {
             div()
                 .h(px(160.))
                 .p_6()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
+                .child(error)
+                .into_any_element()
+        } else {
+            // Layout can take a while for a large graph; pulse like a loading image.
+            div()
+                .h(px(160.))
+                .p(px(CARD_INSET))
                 .child(
-                    self.error
-                        .clone()
-                        .unwrap_or_else(|| "正在后台生成图表…".into()),
+                    div()
+                        .debug_selector(|| "diagram-skeleton".into())
+                        .relative()
+                        .size_full()
+                        .child(crate::media::pending_skeleton(
+                            gpui_kit::assets::IconName::Network,
+                            cx,
+                        )),
                 )
                 .into_any_element()
         };
@@ -1037,6 +1049,42 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_diagram_shows_a_skeleton_until_it_is_drawn(cx: &mut TestAppContext) {
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let card = cx.new(|cx| {
+                    DiagramCard::new("graph LR; A-->B".into(), RenderQueue::new(), window, cx)
+                });
+                cx.new(|_| DiagramDocument(card))
+            })
+            .unwrap()
+        });
+        let mut visual = VisualTestContext::from_window(handle, cx);
+        // First frame: the background render has not run yet.
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            visual.debug_bounds("diagram-skeleton").is_some(),
+            "a pending diagram keeps its place with a skeleton"
+        );
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(visual.debug_bounds("inline-diagram").is_some());
+        assert!(
+            visual.debug_bounds("diagram-skeleton").is_none(),
+            "the skeleton goes away once the diagram is drawn"
+        );
     }
 
     #[gpui_kit::test]

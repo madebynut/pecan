@@ -598,6 +598,59 @@ fn skeleton(error: Option<&str>, cx: &App) -> impl IntoElement {
         )
 }
 
+/// A pulsing placeholder that fills its parent while something is still being
+/// prepared, drawn like a loading image's skeleton with `icon` in the middle.
+/// Reduced motion keeps the surface still.
+pub(crate) fn pending_skeleton(icon: AssetIcon, cx: &App) -> impl IntoElement {
+    let surface = if cx.reduce_motion() {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .rounded(px(8.))
+            .bg(cx.theme().skeleton)
+            .into_any_element()
+    } else {
+        Skeleton::new()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .rounded(px(8.))
+            .into_any_element()
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(surface)
+        // The skeleton fill is close to the dark page background; the outline keeps its shape.
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(cx.theme().border),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(cx.theme().muted_foreground)
+                .child(Icon::new(icon).size(px(28.))),
+        )
+}
+
 fn image_error(error: &str) -> impl IntoElement {
     div()
         .debug_selector(|| "image-error".into())

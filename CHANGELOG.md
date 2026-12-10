@@ -2,6 +2,22 @@
 
 这里记录每个版本面向用户的变化。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。发布时，对应版本的这一节会成为 GitHub Releases 的说明。
 
+## [1.0.0-rc.2] - 2026-12-10
+
+### 改进
+
+- Mermaid 时序图的自调用改为方角线条。
+- Mermaid 图生成和绘制时，原位显示与网络图片相同的骨架图，不再只显示一行文字；绘制完成时不跳动。
+
+### 修复
+
+- 从 Word、EPUB 等文件导入时，Windows 上以 `/` 或 `\` 开头的图片路径不再读取当前盘上的文件。
+
+### 发布流程
+
+- 发布前先检查依赖的漏洞、许可证和来源（`cargo deny`），推送到 `main` 时也运行全部检查。
+- 构建需要 Rust 1.100 或更高版本。
+
 ## [1.0.0-rc.1] - 2026-12-01
 
 1.0.0 的候选发布版。没有发现问题的话，正式版将与它相同。
@@ -58,6 +74,7 @@
 
 第一个公开测试版，支持 macOS、Windows 和 Linux。
 
+[1.0.0-rc.2]: https://github.com/madebynut/pecan/compare/v1.0.0-rc.1...v1.0.0-rc.2
 [1.0.0-rc.1]: https://github.com/madebynut/pecan/compare/v1.0.0-beta.2...v1.0.0-rc.1
 [1.0.0-beta.2]: https://github.com/madebynut/pecan/compare/v1.0.0-beta.1...v1.0.0-beta.2
 [1.0.0-beta.1]: https://github.com/madebynut/pecan/releases/tag/v1.0.0-beta.1
