@@ -11726,7 +11726,7 @@ Used by:
 - pathfinder_simd 0.5.7
 - pdf-writer 0.15.0
 - pin-project-internal 1.2.0
-- pin-project-lite 0.2.18
+- pin-project-lite 0.2.19
 - pin-project 1.2.0
 - proc-macro2 1.0.107
 - profiling-procmacros 1.0.18
@@ -11747,12 +11747,12 @@ Used by:
 - semver 1.0.28
 - seq-macro 0.3.6
 - serde-saphyr 1.3.0
-- serde 1.0.229
+- serde 1.0.230
 - serde_bytes 0.11.19
-- serde_core 1.0.229
-- serde_derive 1.0.229
+- serde_core 1.0.230
+- serde_derive 1.0.230
 - serde_derive_internals 0.30.0
-- serde_json 1.0.154
+- serde_json 1.0.157
 - serde_repr 0.1.21
 - serde_urlencoded 0.7.1
 - simdutf8 0.1.5
